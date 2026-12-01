@@ -228,7 +228,6 @@ class BaseStrategy(ABC):
     def __init__(self, name: str, config: dict[str, Any] | None = None) -> None:
         self.name = name
         self.config = config or {}
-        self._trade_history: list[dict[str, Any]] = []
         logger.info("Strategy initialised: {}", self.name)
 
     # -- abstract interface --------------------------------------------------
@@ -295,11 +294,6 @@ class BaseStrategy(ABC):
     def calc_ema(series: pd.Series, period: int) -> pd.Series:
         """Exponential Moving Average."""
         return series.ewm(span=period, adjust=False).mean()
-
-    @staticmethod
-    def calc_sma(series: pd.Series, period: int) -> pd.Series:
-        """Simple Moving Average."""
-        return series.rolling(window=period).mean()
 
     @staticmethod
     def calc_bollinger_bands(
@@ -408,34 +402,6 @@ class BaseStrategy(ABC):
         return volume / avg.replace(0, np.nan)
 
     # -- bookkeeping ---------------------------------------------------------
-
-    def record_trade(self, signal: Signal, result: dict[str, Any]) -> None:
-        """Append a completed trade to the internal history."""
-        entry = {
-            "signal": signal,
-            "result": result,
-            "recorded_at": datetime.now(timezone.utc).isoformat(),
-        }
-        self._trade_history.append(entry)
-        logger.debug(
-            "[{}] Trade recorded – {} {} @ confidence {:.2f}",
-            self.name,
-            signal.action.value,
-            signal.symbol,
-            signal.confidence,
-        )
-
-    @property
-    def win_rate(self) -> float:
-        """Fraction of profitable trades in the recorded history."""
-        if not self._trade_history:
-            return 0.0
-        wins = sum(
-            1
-            for t in self._trade_history
-            if t.get("result", {}).get("pnl", 0) > 0
-        )
-        return wins / len(self._trade_history)
 
     def validate_dataframe(self, df: pd.DataFrame) -> bool:
         """Ensure *df* has the minimum required columns and rows.

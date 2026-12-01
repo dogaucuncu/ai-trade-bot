@@ -2,8 +2,8 @@
 Performance metrics — honest, timeframe-aware risk/return statistics.
 
 Centralises every risk-adjusted metric used across the project so that the
-strategy :class:`~backtest.backtester.Backtester` and the walk-forward ML
-evaluator report the *same* numbers, computed the *same* (correct) way.
+paper report, the dashboard and the walk-forward ML evaluator report the
+*same* numbers, computed the *same* (correct) way.
 
 Why this module exists
 ----------------------

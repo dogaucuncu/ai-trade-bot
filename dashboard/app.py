@@ -29,7 +29,6 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from loguru import logger
@@ -41,6 +40,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
+from backtest.metrics import expectancy, max_drawdown, profit_factor, win_rate  # noqa: E402
 from config.settings import settings  # noqa: E402
 
 
@@ -143,9 +143,6 @@ class DashboardState:
     def __init__(self) -> None:
         self.engine: Any = None
         self.start_time: datetime = datetime.now(timezone.utc)
-        self.recent_signals: list[dict[str, Any]] = []
-        self.recent_trades: list[dict[str, Any]] = []
-        self.daily_equity_curve: list[dict[str, Any]] = []
         self._broadcast_task: asyncio.Task[None] | None = None
 
     def attach_engine(self, engine: Any) -> None:
@@ -194,26 +191,6 @@ class DashboardState:
             "daily_pnl": 0.0,
             "timestamp": now.isoformat(),
         }
-
-    def add_signal(self, signal_dict: dict[str, Any]) -> None:
-        """Record a signal (kept in memory, capped at 200)."""
-        self.recent_signals.insert(0, signal_dict)
-        self.recent_signals = self.recent_signals[:200]
-
-    def add_trade(self, trade_dict: dict[str, Any]) -> None:
-        """Record a trade (kept in memory, capped at 200)."""
-        self.recent_trades.insert(0, trade_dict)
-        self.recent_trades = self.recent_trades[:200]
-
-    def record_equity(self, balance: float) -> None:
-        """Append a point to the equity curve."""
-        self.daily_equity_curve.append({
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "balance": balance,
-        })
-        # Keep last 1 440 points (~24 h at 1-min ticks)
-        self.daily_equity_curve = self.daily_equity_curve[-1440:]
-
 
 state = DashboardState()
 
@@ -382,8 +359,6 @@ async def api_account() -> dict[str, Any]:
             "total_pnl_pct": 0.0,
             "daily_pnl": 0.0,
             "daily_pnl_pct": 0.0,
-            "crypto_capital": settings.crypto_capital,
-            "stock_capital": settings.stock_capital,
         }
 
     try:
@@ -412,8 +387,6 @@ async def api_account() -> dict[str, Any]:
             (daily_pnl / settings.initial_capital) * 100
             if settings.initial_capital > 0 else 0.0, 2,
         ),
-        "crypto_capital": round(settings.crypto_capital, 2),
-        "stock_capital": round(settings.stock_capital, 2),
     }
 
 
@@ -487,137 +460,80 @@ async def api_chart_data(symbol: str = "DOGE/USDT", timeframe: str = "1h", limit
 
 
 async def _fetch_db_trades(limit: int = 200) -> list[dict[str, Any]]:
-    """Return recent trades from the engine's DB (source of truth).
-
-    The engine persists every closed position via ``storage.save_trade``; the
-    dashboard reads from there so history survives restarts. Falls back to the
-    in-memory list only if no engine/storage is attached. Maps ``side`` →
-    ``action`` so the frontend's existing rendering works unchanged.
-    """
-    engine = state.engine
-    storage = getattr(engine, "storage", None) if engine is not None else None
-    if storage is not None:
-        try:
-            rows = await storage.get_trades(limit=limit)
-            return [
-                {
-                    "timestamp": r["timestamp"],
-                    "symbol": r["symbol"],
-                    "side": r["side"],
-                    "action": (r["side"] or "").upper(),
-                    "price": r["price"],
-                    "quantity": r["quantity"],
-                    "pnl": r["pnl"] or 0.0,
-                    "strategy": r["strategy"],
-                    "status": r["status"],
-                }
-                for r in rows
-            ]
-        except Exception:
-            logger.exception("[dashboard] DB trade fetch failed — using in-memory")
-    return list(state.recent_trades)
+    """Recent trades from the engine's DB (the source of truth; survives
+    restarts). ``side`` is also exposed as ``action`` for the frontend."""
+    storage = getattr(state.engine, "storage", None)
+    if storage is None:
+        return []
+    try:
+        rows = await storage.get_trades(limit=limit)
+    except Exception:
+        logger.exception("[dashboard] DB trade fetch failed")
+        return []
+    return [{**r, "action": (r["side"] or "").upper(), "pnl": r["pnl"] or 0.0} for r in rows]
 
 
 @app.get("/api/trades")
 async def api_trades() -> list[dict[str, Any]]:
     """Recent trade history (last 50) — from the persisted DB."""
-    trades = await _fetch_db_trades(limit=50)
-    return trades[:50]
-
-
-@app.get("/api/signals")
-async def api_signals() -> list[dict[str, Any]]:
-    """Recent signals from strategies (last 50)."""
-    return state.recent_signals[:50]
+    return await _fetch_db_trades(limit=50)
 
 
 async def _fetch_db_equity_curve(limit: int = 2000) -> list[dict[str, Any]]:
-    """Return the equity curve from the engine's DB (falls back to in-memory)."""
-    engine = state.engine
-    storage = getattr(engine, "storage", None) if engine is not None else None
-    if storage is not None:
-        try:
-            return await storage.get_equity_curve(limit=limit)
-        except Exception:
-            logger.exception("[dashboard] DB equity fetch failed — using in-memory")
-    return state.daily_equity_curve
+    """The most recent equity snapshots from the engine's DB."""
+    storage = getattr(state.engine, "storage", None)
+    if storage is None:
+        return []
+    try:
+        return await storage.get_equity_curve(limit=limit)
+    except Exception:
+        logger.exception("[dashboard] DB equity fetch failed")
+        return []
 
 
 @app.get("/api/performance")
 async def api_performance() -> dict[str, Any]:
-    """Daily / weekly / monthly performance statistics (from the persisted DB)."""
-    trades = await _fetch_db_trades(limit=1000)
+    """Trade statistics and the equity curve.
+
+    Uses the same metric functions and the same trade filter as
+    ``paper_report.py`` (only trades booked in the current mode), so the
+    dashboard and the report can never disagree.
+    """
+    trades = [
+        t for t in await _fetch_db_trades(limit=100_000)
+        if t.get("mode") == settings.trading_mode
+    ]
     equity_curve = await _fetch_db_equity_curve()
-    if not trades:
-        return {
-            "total_trades": 0,
-            "winning_trades": 0,
-            "losing_trades": 0,
-            "win_rate": 0.0,
-            "total_pnl": 0.0,
-            "avg_win": 0.0,
-            "avg_loss": 0.0,
-            "profit_factor": 0.0,
-            "best_trade": 0.0,
-            "worst_trade": 0.0,
-            "equity_curve": equity_curve,
-            "strategy_stats": {},
-        }
+    pnls = [t["pnl"] for t in trades]
+    wins = [x for x in pnls if x > 0]
+    losses = [x for x in pnls if x < 0]
+    pf = profit_factor(pnls)
 
-    pnls = [t.get("pnl", 0.0) for t in trades]
-    wins = [p for p in pnls if p > 0]
-    losses = [p for p in pnls if p < 0]
-
-    total_wins = sum(wins) if wins else 0.0
-    total_losses = abs(sum(losses)) if losses else 0.0
-
-    # Per-strategy breakdown
     strategy_stats: dict[str, dict[str, Any]] = {}
     for t in trades:
-        s = t.get("strategy", "unknown")
-        if s not in strategy_stats:
-            strategy_stats[s] = {"trades": 0, "wins": 0, "pnl": 0.0}
-        strategy_stats[s]["trades"] += 1
-        pnl = t.get("pnl", 0.0)
-        strategy_stats[s]["pnl"] += pnl
-        if pnl > 0:
-            strategy_stats[s]["wins"] += 1
+        st = strategy_stats.setdefault(t.get("strategy", "unknown"), {"trades": 0, "wins": 0, "pnl": 0.0})
+        st["trades"] += 1
+        st["wins"] += t["pnl"] > 0
+        st["pnl"] += t["pnl"]
+    for st in strategy_stats.values():
+        st["win_rate"] = round(st["wins"] / st["trades"] * 100, 1)
+        st["pnl"] = round(st["pnl"], 4)
 
-    for s_data in strategy_stats.values():
-        total = s_data["trades"]
-        s_data["win_rate"] = round(
-            (s_data["wins"] / total) * 100 if total > 0 else 0.0, 1,
-        )
-        s_data["pnl"] = round(s_data["pnl"], 4)
-
-    eq_vals = [p.get("equity", p.get("balance", 0.0)) for p in equity_curve]
-    peak, max_dd = 0.0, 0.0
-    for v in eq_vals:
-        peak = max(peak, v)
-        if peak > 0:
-            max_dd = max(max_dd, (peak - v) / peak)
-
+    equity = [p.get("equity", p.get("balance", 0.0)) for p in equity_curve]
     return {
-        "expectancy": round(sum(pnls) / len(pnls), 4) if pnls else 0.0,
-        "max_drawdown_pct": round(max_dd * 100, 2),
-        "total_trades": len(trades),
+        "expectancy": round(expectancy(pnls), 4),
+        "max_drawdown_pct": round(max_drawdown(equity) * 100, 2) if len(equity) > 1 else 0.0,
+        "total_trades": len(pnls),
         "winning_trades": len(wins),
         "losing_trades": len(losses),
-        "win_rate": round(
-            (len(wins) / len(trades)) * 100 if trades else 0.0, 1,
-        ),
+        "win_rate": round(win_rate(pnls) * 100, 1),
         "total_pnl": round(sum(pnls), 4),
-        "avg_win": round(
-            (total_wins / len(wins)) if wins else 0.0, 4,
-        ),
-        "avg_loss": round(
-            (total_losses / len(losses)) if losses else 0.0, 4,
-        ),
-        "profit_factor": round(
-            (total_wins / total_losses) if total_losses > 0 else 0.0, 2,
-        ),
-        "best_trade": round(max(pnls) if pnls else 0.0, 4),
-        "worst_trade": round(min(pnls) if pnls else 0.0, 4),
+        "avg_win": round(sum(wins) / len(wins), 4) if wins else 0.0,
+        "avg_loss": round(-sum(losses) / len(losses), 4) if losses else 0.0,
+        # None when undefined (no losses yet): JSON has no infinity.
+        "profit_factor": round(pf, 2) if pf != float("inf") else None,
+        "best_trade": round(max(pnls), 4) if pnls else 0.0,
+        "worst_trade": round(min(pnls), 4) if pnls else 0.0,
         "equity_curve": equity_curve,
         "strategy_stats": strategy_stats,
     }
@@ -746,28 +662,3 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 # =========================================================================
 # Startup helper — attach engine and run uvicorn
 # =========================================================================
-
-def run_dashboard(engine: Any | None = None) -> None:
-    """Convenience function to start the dashboard with an optional engine.
-
-    Parameters
-    ----------
-    engine : BotEngine | None
-        The live bot engine to attach.
-    """
-    import uvicorn
-
-    if engine is not None:
-        state.attach_engine(engine)
-
-    logger.info(
-        "[dashboard] Starting on {}:{}",
-        settings.dashboard_host,
-        settings.dashboard_port,
-    )
-    uvicorn.run(
-        app,
-        host=settings.dashboard_host,
-        port=settings.dashboard_port,
-        log_level="info",
-    )

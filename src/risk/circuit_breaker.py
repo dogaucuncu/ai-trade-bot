@@ -77,6 +77,10 @@ class CircuitBreaker:
     ) -> None:
         self.capital = capital
         self.peak_equity: float = capital
+        # A manual emergency stop must survive the next check_all(): that call
+        # rebuilds the state from live conditions and used to drop it back to
+        # NORMAL before the engine ever closed the positions.
+        self._manual_emergency: str | None = None
         self.daily_loss_limit_pct = daily_loss_limit_pct
         self.max_drawdown_pct = max_drawdown_pct
         self.flash_crash_pct = flash_crash_pct
@@ -128,6 +132,9 @@ class CircuitBreaker:
         """
         alerts: list[str] = []
         new_state = BreakerState.NORMAL
+        if self._manual_emergency:
+            alerts.append(f"EMERGENCY STOP triggered: {self._manual_emergency}")
+            new_state = BreakerState.EMERGENCY
 
         # --- 1. Daily loss ------------------------------------------------
         daily_limit = self.capital * self.daily_loss_limit_pct
@@ -194,8 +201,10 @@ class CircuitBreaker:
     def trigger_emergency_stop(self, reason: str = "manual") -> None:
         """Force an immediate EMERGENCY state.
 
-        The bot engine should respond by closing all open positions.
+        The bot engine should respond by closing all open positions. The state
+        stays EMERGENCY (no new entries) until :meth:`reset` is called.
         """
+        self._manual_emergency = reason
         self._transition(
             BreakerState.EMERGENCY,
             [f"EMERGENCY STOP triggered: {reason}"],
@@ -204,19 +213,10 @@ class CircuitBreaker:
     def reset(self) -> None:
         """Return to NORMAL state (e.g. after manual review)."""
         old = self.state
+        self._manual_emergency = None
         self.state = BreakerState.NORMAL
         logger.info("[breaker] Reset from {} → NORMAL", old.value)
         self._log_transition(old, BreakerState.NORMAL, ["manual reset"])
-
-    @property
-    def is_safe(self) -> bool:
-        """``True`` only when the breaker is in NORMAL state."""
-        return self.state == BreakerState.NORMAL
-
-    @property
-    def allows_new_entries(self) -> bool:
-        """``True`` when new positions can be opened (NORMAL only)."""
-        return self.state == BreakerState.NORMAL
 
     @property
     def requires_close_all(self) -> bool:

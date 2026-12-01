@@ -5,8 +5,8 @@ Fetches OHLCV candle data from:
   • Binance (crypto altcoins) via CCXT async
   • Alpaca Markets (US equities) via alpaca-py
 
-Collected data is normalised into pandas DataFrames and optionally
-persisted through the :class:`Storage` layer.
+Collected data is normalised into pandas DataFrames (the engine persists
+trades and equity itself, see src/data/storage.py).
 
 Usage::
 
@@ -32,7 +32,6 @@ from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from loguru import logger
 
 from config.settings import Settings
-from src.data.storage import Storage
 from src.net import verified_ssl_context
 
 # ── Timeframe mapping helpers ───────────────────────────────────────────
@@ -54,18 +53,10 @@ class DataCollector:
     ----------
     settings:
         Application settings (API keys, pairs, etc.).
-    storage:
-        Optional :class:`Storage` instance.  When provided, every fetch
-        automatically persists the returned candles to SQLite.
     """
 
-    def __init__(
-        self,
-        settings: Settings,
-        storage: Optional[Storage] = None,
-    ) -> None:
+    def __init__(self, settings: Settings) -> None:
         self._settings = settings
-        self._storage = storage
 
         # ── Binance (CCXT async) ────────────────────────────────────
         exchange_opts: dict = {
@@ -190,10 +181,6 @@ class DataCollector:
             "Fetched {} candles for {} [{}]", len(df), symbol, timeframe
         )
 
-        # Persist if storage is available
-        if self._storage is not None:
-            await self._storage.save_candles(df, symbol=symbol, timeframe=timeframe)
-
         return df
 
     # ------------------------------------------------------------------
@@ -293,9 +280,6 @@ class DataCollector:
         )
 
         logger.info("Fetched {} bars for {} [{}]", len(df), symbol, timeframe)
-
-        if self._storage is not None:
-            await self._storage.save_candles(df, symbol=symbol, timeframe=timeframe)
 
         return df
 
