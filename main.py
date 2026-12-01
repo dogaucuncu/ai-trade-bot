@@ -51,24 +51,44 @@ def _print_banner(settings) -> None:  # noqa: ANN001
 
     banner = r"""
     ╔══════════════════════════════════════════════════════════════╗
-    ║              🤖  AI TRADE BOT  v0.1.0  🤖                  ║
-    ║         Crypto (Binance) + Stocks (Alpaca)                  ║
-    ║         Micro-capital · AI-powered signals                  ║
+    ║                  AI TRADE BOT  v0.2.0                        ║
+    ║        Binance spot · 4h trend breakout · paper first        ║
+    ║        Fees + slippage counted · regime-gated longs          ║
     ╚══════════════════════════════════════════════════════════════╝
     """
     logger.opt(raw=True).info(banner)
     logger.info("Mode          : {}", settings.trading_mode.upper())
     logger.info("Capital       : ${:.2f} total", settings.initial_capital)
-    logger.info("  Crypto      : ${:.2f} ({:.0%})", settings.crypto_capital, settings.crypto_allocation)
-    logger.info("  Stocks      : ${:.2f} ({:.0%})", settings.stock_capital, settings.stock_allocation)
     logger.info("Binance pairs : {}", ", ".join(settings.binance.default_pairs))
-    logger.info("Alpaca symbols: {}", ", ".join(settings.alpaca.default_symbols))
+    logger.info(
+        "Alpaca stocks : {}",
+        ", ".join(settings.alpaca.default_symbols) if settings.stocks_enabled else "off (STOCKS_ENABLED=false)",
+    )
+    logger.info(
+        "Costs         : fee {:.2%} + slippage {:.2%} per side, {}",
+        settings.fee_rate, settings.slippage_rate,
+        "long only (spot)" if settings.long_only else "long/short",
+    )
+    logger.info("Regime gate   : {}", settings.regime_gate)
     logger.info("Fractional    : {}", settings.fractional_shares)
     logger.info("Timeframes    : {}", ", ".join(settings.timeframes))
     logger.info("Database      : {}", settings.db_url)
     logger.info("Risk per trade: {:.0%} (~${:.2f})", settings.risk.max_risk_per_trade, settings.initial_capital * settings.risk.max_risk_per_trade)
-    logger.info("Max positions : {} (crypto={}, stock={})", settings.risk.max_open_positions, settings.risk.max_crypto_positions, settings.risk.max_stock_positions)
+    logger.info("Max positions : {} (crypto={}), max exposure {:.0%}", settings.risk.max_open_positions, settings.risk.max_crypto_positions, settings.risk.max_portfolio_exposure)
     logger.info("Max drawdown  : {:.0%}", settings.risk.max_drawdown)
+    per_position = (
+        settings.initial_capital
+        * settings.risk.max_portfolio_exposure
+        / max(1, settings.risk.max_open_positions)
+    )
+    if per_position < settings.risk.min_order_value_usd:
+        logger.error(
+            "Per-position budget ${:.2f} is below the ${:.2f} minimum order — "
+            "NO trade can open. Raise INITIAL_CAPITAL (>= ${:.0f}).",
+            per_position, settings.risk.min_order_value_usd,
+            settings.risk.min_order_value_usd * settings.risk.max_open_positions
+            / settings.risk.max_portfolio_exposure,
+        )
 
 
 def _verify_imports() -> bool:
@@ -121,13 +141,23 @@ async def _async_main(settings) -> None:  # noqa: ANN001
     # In paper mode, we do a dry run (no actual orders sent to exchange unless using testnet)
     is_dry_run = (settings.trading_mode == "paper")
     
+    from src.risk.manager import RiskConfig
+
     engine = BotEngine(
         capital=settings.initial_capital,
         crypto_symbols=list(settings.binance.default_pairs),
-        stock_symbols=list(settings.alpaca.default_symbols),
+        stock_symbols=(
+            list(settings.alpaca.default_symbols) if settings.stocks_enabled else []
+        ),
         dry_run=is_dry_run,
         storage=storage,
+        fee_rate=settings.fee_rate,
+        slippage_rate=settings.slippage_rate,
+        long_only=settings.long_only,
+        reentry_cooldown_min=settings.reentry_cooldown_min,
+        risk_config=RiskConfig.from_settings(settings.risk),
     )
+    engine.attach_regime_gate(_build_regime_gate(settings, engine))
     await engine.initialize()
     
     # Attach engine to dashboard state
@@ -156,6 +186,26 @@ async def _async_main(settings) -> None:  # noqa: ANN001
     finally:
         await engine.shutdown()
         await storage.close()
+
+
+def _build_regime_gate(settings, engine):  # noqa: ANN001, ANN202
+    """Create the crypto regime gate (None when REGIME_GATE=off)."""
+    from loguru import logger
+    from src.risk.regime_gate import RegimeGate, binance_funding_fetcher
+
+    mode = settings.regime_gate
+    if mode == "off":
+        return None
+    if mode not in {"observe", "enforce"}:
+        # A typo must not silently switch the validated protection off.
+        logger.warning("Unknown REGIME_GATE={!r} — using 'enforce'", mode)
+        mode = "enforce"
+    return RegimeGate(
+        fetch=lambda sym, tf, limit: engine._fetch_data(sym, tf, limit=limit),
+        universe=list(settings.binance.default_pairs),
+        mode=mode,
+        funding_fetch=binance_funding_fetcher(engine._get_http_session),
+    )
 
 
 def _enable_os_trust_store() -> None:
