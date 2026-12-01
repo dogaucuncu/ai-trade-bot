@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, time
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -23,19 +23,13 @@ from loguru import logger
 
 try:
     from alpaca.trading.client import TradingClient  # type: ignore[import-untyped]
-    from alpaca.trading.requests import (  # type: ignore[import-untyped]
+    from alpaca.trading.requests import (
         GetOrdersRequest,
         LimitOrderRequest,
         MarketOrderRequest,
-        StopLossRequest,
         StopOrderRequest,
     )
-    from alpaca.trading.enums import (  # type: ignore[import-untyped]
-        OrderSide,
-        OrderStatus as AlpacaOrderStatus,
-        QueryOrderStatus,
-        TimeInForce,
-    )
+    from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
 
     ALPACA_AVAILABLE = True
 except ImportError:
@@ -218,28 +212,6 @@ class AlpacaExecutor:
         logger.debug("[alpaca] Balance: {}", result)
         return result
 
-    async def get_positions(self) -> list[dict[str, Any]]:
-        """Return all open positions."""
-
-        def _fetch() -> list[dict[str, Any]]:
-            positions = self._client.get_all_positions()
-            return [
-                {
-                    "symbol": p.symbol,
-                    "qty": float(p.qty),
-                    "side": p.side.value,
-                    "avg_entry_price": float(p.avg_entry_price),
-                    "current_price": float(p.current_price),
-                    "unrealized_pl": float(p.unrealized_pl),
-                    "market_value": float(p.market_value),
-                }
-                for p in positions
-            ]
-
-        result = await self._retry_sync(_fetch)
-        logger.debug("[alpaca] {} open positions", len(result))
-        return result
-
     async def get_open_orders(self) -> list[dict[str, Any]]:
         """Return all open orders."""
 
@@ -276,22 +248,6 @@ class AlpacaExecutor:
             return False
         current_time = now_et.time()
         return _MARKET_OPEN <= current_time <= _MARKET_CLOSE
-
-    @staticmethod
-    def next_market_open() -> datetime:
-        """Return the next market open as a UTC datetime."""
-        now_et = datetime.now(_ET)
-        target = now_et.replace(
-            hour=9, minute=30, second=0, microsecond=0
-        )
-        if now_et.time() >= _MARKET_OPEN:
-            # Already past open today, try next weekday
-            target = target + timedelta(days=1)
-
-        while target.weekday() >= 5:
-            target = target + timedelta(days=1)
-
-        return target.astimezone(timezone.utc)
 
     # -------------------------------------------------------------- retry
 

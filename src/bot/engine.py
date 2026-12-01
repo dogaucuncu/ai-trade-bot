@@ -35,9 +35,8 @@ from loguru import logger
 
 from src.execution.order_manager import OrderManager, OrderType
 from src.net import verified_ssl_context
-from src.risk.circuit_breaker import BreakerState, CircuitBreaker
+from src.risk.circuit_breaker import CircuitBreaker
 from src.risk.manager import RiskManager
-from src.risk.position_sizer import PositionSizer
 from src.strategy.base import BaseStrategy, Position, Signal, TradeAction
 from src.strategy.breakout import BreakoutStrategy
 from src.strategy.ensemble import EnsembleStrategy
@@ -133,9 +132,6 @@ class BotEngine:
         # ---- components (initialised in initialize()) --------------------
         self.risk_manager = RiskManager(capital=capital, config=risk_config)
         self.circuit_breaker = CircuitBreaker(capital=capital)
-        self.position_sizer = PositionSizer(
-            max_risk_pct=0.02, min_order_usd=5.0
-        )
         self.order_manager = OrderManager(risk_manager=self.risk_manager)
 
         # ---- strategies --------------------------------------------------
@@ -155,13 +151,8 @@ class BotEngine:
         self.scalping = ScalpingStrategy()
         self.momentum = MomentumStrategy()
         self.mean_reversion = MeanReversionStrategy()
-        # VWAP reversion had the best in-sample edge in backtest/strategy_eval:
-        # PF>1 on ALL five coins (DOGE 1.78, SOL 1.56, AVAX 1.27, XRP 1.23,
-        # ADA 1.03). HONEST CAVEAT: a 70/30 IS/OOS split shows the edge is only
-        # marginal out-of-sample (SOL ~0.95, AVAX ~0.87, DOGE too few OOS
-        # trades). It clears the same bar as mean_reversion, so it is enabled for
-        # PAPER forward-testing only — the real proof. Validate in paper before
-        # trusting it live. Re-check with: python -m backtest.optimize ...
+        # Disabled strategies stay instantiated so positions they opened before
+        # can still be recovered and exited after a restart.
         self.vwap_reversion = VWAPReversionStrategy()
         # Breakout instantiated for backtesting/comparison but NOT enabled —
         # PF<1 on every coin, so it stays out of the live loop.
@@ -287,7 +278,7 @@ class BotEngine:
         try:
             from src.data.collector import DataCollector
 
-            self._collector = DataCollector(_settings, storage=None)
+            self._collector = DataCollector(_settings)
         except Exception as exc:
             logger.warning("DataCollector init failed (stock feed off) — {}", exc)
 
@@ -824,6 +815,10 @@ class BotEngine:
 
     # ------------------------------------------------- position monitoring
 
+    _BINANCE_INTERVALS = frozenset(
+        {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d"}
+    )
+
     _TF_MINUTES = {
         "1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30,
         "1h": 60, "2h": 120, "4h": 240, "1d": 1440,
@@ -1131,13 +1126,12 @@ class BotEngine:
         # Convert CCXT symbol format "BASE/QUOTE" → "BASEQUOTE" (e.g. DOGE/USDT → DOGEUSDT)
         binance_symbol = symbol.replace("/", "")
 
-        # Map CCXT timeframes to Binance API intervals
-        tf_map = {
-            "1m": "1m", "3m": "3m", "5m": "5m", "15m": "15m",
-            "30m": "30m", "1h": "1h", "2h": "2h", "4h": "4h",
-            "6h": "6h", "8h": "8h", "12h": "12h", "1d": "1d",
-        }
-        interval = tf_map.get(timeframe, "1m")
+        # Binance uses the same interval names as ccxt. An unknown timeframe is
+        # an error, not silently 1m data (which would mislead a strategy).
+        if timeframe not in self._BINANCE_INTERVALS:
+            logger.error("[engine] Unsupported timeframe {!r} for {}", timeframe, symbol)
+            return None
+        interval = timeframe
 
         url = (
             f"https://api.binance.com/api/v3/klines"
@@ -1288,11 +1282,6 @@ class BotEngine:
             "trend_breakout": self.trend_breakout,
         }
         return mapping.get(name)
-
-    def _get_strategy_win_rate(self, name: str) -> float:
-        """Return the strategy's historical win rate (or default)."""
-        strat = self._get_strategy_by_name(name)
-        return strat.win_rate if strat else 0.5
 
     @staticmethod
     def _symbols_with_model(symbols: list[str], timeframe: str) -> list[str]:

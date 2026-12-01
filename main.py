@@ -70,8 +70,6 @@ def _print_banner(settings) -> None:  # noqa: ANN001
         "long only (spot)" if settings.long_only else "long/short",
     )
     logger.info("Regime gate   : {}", settings.regime_gate)
-    logger.info("Fractional    : {}", settings.fractional_shares)
-    logger.info("Timeframes    : {}", ", ".join(settings.timeframes))
     logger.info("Database      : {}", settings.db_url)
     logger.info("Risk per trade: {:.0%} (~${:.2f})", settings.risk.max_risk_per_trade, settings.initial_capital * settings.risk.max_risk_per_trade)
     logger.info("Max positions : {} (crypto={}), max exposure {:.0%}", settings.risk.max_open_positions, settings.risk.max_crypto_positions, settings.risk.max_portfolio_exposure)
@@ -99,7 +97,6 @@ def _verify_imports() -> bool:
         ("config.settings", "Settings"),
         ("src.data.collector", "DataCollector"),
         ("src.data.storage", "Storage"),
-        ("src.data.websocket_feed", "WebSocketFeed"),
         ("src.indicators.technical", "TechnicalIndicators"),
     ]
 
