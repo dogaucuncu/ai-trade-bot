@@ -153,15 +153,22 @@ class Position:
     # Exchange order id of the protective stop-loss resting on the exchange
     # (live mode only). Cancelled before the engine market-closes the position.
     stop_order_id: str | None = None
+    # Entry fee already paid in USD; unrealised P&L is reported net of it so
+    # equity never looks better than what closing would actually return.
+    fees_paid: float = 0.0
+    # Timeframe of the strategy that opened the position (exits are evaluated
+    # on this timeframe, not on the 1m monitoring feed).
+    timeframe: str = "15m"
 
     # -- helpers -------------------------------------------------------------
 
     def update_pnl(self, current_price: float) -> None:
-        """Re-calculate unrealised P&L given the latest market price."""
+        """Re-calculate unrealised P&L (net of the entry fee) at *current_price*."""
         if self.side == TradeAction.BUY:
-            self.unrealized_pnl = (current_price - self.entry_price) * self.quantity
+            gross = (current_price - self.entry_price) * self.quantity
         else:
-            self.unrealized_pnl = (self.entry_price - current_price) * self.quantity
+            gross = (self.entry_price - current_price) * self.quantity
+        self.unrealized_pnl = gross - self.fees_paid
 
     def pnl_pct(self, current_price: float) -> float:
         """Return P&L as a percentage of the entry value."""

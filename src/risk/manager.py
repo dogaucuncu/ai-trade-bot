@@ -41,12 +41,23 @@ class RiskConfig:
     max_risk_per_trade: float = 0.02          # 2% of capital per trade
     daily_loss_limit: float = 0.03            # halt trading after 3% daily loss
     max_drawdown: float = 0.15                # emergency stop at 15% drawdown
-    max_open_positions: int = 3               # small-capital constraint
-    max_crypto_positions: int = 2             # max simultaneous crypto positions
+    max_open_positions: int = 7               # one per coin (see config.settings)
+    max_crypto_positions: int = 7             # max simultaneous crypto positions
     max_stock_positions: int = 1              # max simultaneous stock positions
     max_portfolio_exposure: float = 0.30      # max 30% of balance in open trades
     min_order_value_usd: float = 5.0          # Binance minimum ~$5–10
     min_confidence: float = 0.45             # reject low-confidence signals
+
+    @classmethod
+    def from_settings(cls, risk: Any) -> "RiskConfig":
+        """Build from ``config.settings.RiskSettings`` (the single source of
+        truth). Any field missing on *risk* keeps this class's default."""
+        kwargs = {
+            name: getattr(risk, name)
+            for name in cls.__dataclass_fields__
+            if hasattr(risk, name)
+        }
+        return cls(**kwargs)
 
 
 class RiskManager:

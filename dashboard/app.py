@@ -75,7 +75,8 @@ _ALLOWED_HOSTS: list[str] = list(
 # into the Binance REST URL, so constrain it to the configured universe rather
 # than passing arbitrary user input through.
 _ALLOWED_SYMBOLS: frozenset[str] = frozenset(
-    set(settings.binance.default_pairs) | set(settings.alpaca.default_symbols)
+    set(settings.binance.default_pairs)
+    | (set(settings.alpaca.default_symbols) if settings.stocks_enabled else set())
 )
 _ALLOWED_TIMEFRAMES: frozenset[str] = frozenset(
     {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d"}
@@ -260,6 +261,33 @@ app.add_middleware(
     allow_headers=["Content-Type", "X-Dashboard-Token"],
 )
 
+# -- Security headers -----------------------------------------------------
+# Everything (scripts, styles, charts) is served from this origin; nothing is
+# loaded from CDNs or Google Fonts, so a strict CSP is possible. 'unsafe-inline'
+# is NOT allowed for scripts; inline style attributes are allowed because the
+# chart libraries set element styles at runtime.
+_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; font-src 'self'; connect-src 'self' "
+    f"ws://{settings.dashboard_host}:{settings.dashboard_port} "
+    f"ws://127.0.0.1:{settings.dashboard_port} ws://localhost:{settings.dashboard_port}; "
+    "frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
+)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):  # noqa: ANN001, ANN201
+    response = await call_next(request)
+    response.headers.setdefault("Content-Security-Policy", _CSP)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault(
+        "Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()"
+    )
+    return response
+
+
 # -- Static files / templates --------------------------------------------
 _DASHBOARD_DIR = Path(__file__).resolve().parent
 _STATIC_DIR = _DASHBOARD_DIR / "static"
@@ -298,6 +326,41 @@ async def index(request: Request):
 # Routes — REST API
 # =========================================================================
 
+@app.get("/api/config")
+async def api_config() -> dict[str, Any]:
+    """Static UI configuration: traded universe, capital and cost model."""
+    return {
+        "mode": settings.trading_mode,
+        "initial_capital": settings.initial_capital,
+        "crypto_symbols": list(settings.binance.default_pairs),
+        "stock_symbols": (
+            list(settings.alpaca.default_symbols) if settings.stocks_enabled else []
+        ),
+        "timeframes": ["5m", "15m", "1h", "4h", "1d"],
+        "fee_rate": settings.fee_rate,
+        "slippage_rate": settings.slippage_rate,
+        "long_only": settings.long_only,
+        "regime_gate": settings.regime_gate,
+        "gates": {"min_trades": 30, "ideal_trades": 100, "min_pf": 1.3,
+                  "min_sharpe": 1.0, "max_dd": 0.10},
+    }
+
+
+@app.get("/api/regime")
+async def api_regime() -> dict[str, Any]:
+    """Current market-regime snapshot (cached by the gate, ~1h TTL)."""
+    engine = state.engine
+    gate = getattr(engine, "_regime_gate", None) if engine is not None else None
+    if gate is None:
+        return {"enabled": False, "mode": "off"}
+    try:
+        snap = await gate.snapshot()
+    except Exception:
+        logger.exception("[dashboard] Regime snapshot failed")
+        return {"enabled": True, "mode": gate.mode, "error": "unavailable"}
+    return {"enabled": True, "mode": gate.mode, **snap.as_dict()}
+
+
 @app.get("/api/status")
 async def api_status() -> dict[str, Any]:
     """Bot status: running/stopped, mode, uptime."""
@@ -311,6 +374,9 @@ async def api_account() -> dict[str, Any]:
     if engine is None:
         return {
             "balance": settings.initial_capital,
+            "equity": settings.initial_capital,
+            "unrealized_pnl": 0.0,
+            "open_positions": 0,
             "initial_capital": settings.initial_capital,
             "total_pnl": 0.0,
             "total_pnl_pct": 0.0,
@@ -326,10 +392,15 @@ async def api_account() -> dict[str, Any]:
         balance = engine.capital
 
     daily_pnl = engine.risk_manager.get_daily_pnl()
-    total_pnl = balance - settings.initial_capital
+    unrealised = sum(p.unrealized_pnl for p in engine._positions.values())
+    equity = engine.equity(balance)
+    total_pnl = equity - settings.initial_capital
 
     return {
         "balance": round(balance, 2),
+        "equity": round(equity, 2),
+        "unrealized_pnl": round(unrealised, 2),
+        "open_positions": len(engine._positions),
         "initial_capital": settings.initial_capital,
         "total_pnl": round(total_pnl, 2),
         "total_pnl_pct": round(
@@ -364,6 +435,8 @@ async def api_positions() -> list[dict[str, Any]]:
             "stop_loss": pos.stop_loss,
             "take_profit": pos.take_profit,
             "unrealized_pnl": round(pos.unrealized_pnl, 4),
+            "fees_paid": round(pos.fees_paid, 4),
+            "timeframe": pos.timeframe,
             "entry_time": pos.entry_time.isoformat(),
             "strategy": pos.strategy_name,
         })
@@ -517,7 +590,16 @@ async def api_performance() -> dict[str, Any]:
         )
         s_data["pnl"] = round(s_data["pnl"], 4)
 
+    eq_vals = [p.get("equity", p.get("balance", 0.0)) for p in equity_curve]
+    peak, max_dd = 0.0, 0.0
+    for v in eq_vals:
+        peak = max(peak, v)
+        if peak > 0:
+            max_dd = max(max_dd, (peak - v) / peak)
+
     return {
+        "expectancy": round(sum(pnls) / len(pnls), 4) if pnls else 0.0,
+        "max_drawdown_pct": round(max_dd * 100, 2),
         "total_trades": len(trades),
         "winning_trades": len(wins),
         "losing_trades": len(losses),
