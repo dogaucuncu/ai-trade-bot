@@ -449,14 +449,3 @@ class PredictionService:
     # ------------------------------------------------------------------
     # Cache management
     # ------------------------------------------------------------------
-
-    def clear_cache(self) -> None:
-        """Flush the prediction cache."""
-        self._cache.clear()
-        logger.debug("Prediction cache cleared.")
-
-    def invalidate(self, symbol: str, timeframe: str) -> None:
-        """Remove a specific entry from the cache."""
-        key = (symbol, timeframe)
-        self._cache.pop(key, None)
-        logger.debug("Cache invalidated for {}:{}", symbol, timeframe)

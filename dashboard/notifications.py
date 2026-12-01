@@ -428,25 +428,6 @@ class NotificationManager:
             notification_type.upper(), title, message,
         )
 
-    def get_recent_notifications(
-        self, limit: int = 50
-    ) -> list[dict[str, str]]:
-        """Return the most recent web-push notifications.
-
-        Parameters
-        ----------
-        limit : int
-            Maximum number of notifications to return.
-
-        Returns
-        -------
-        list[dict]
-            Notification dicts, newest first.
-        """
-        items = list(self._push_buffer)
-        items.reverse()
-        return items[:limit]
-
     # ---------------------------------------------------------------- internals
 
     def _check_rate_limit(self) -> bool:

@@ -19,8 +19,6 @@ Usage::
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
-from typing import Literal
 
 import aiohttp
 from loguru import logger
@@ -51,14 +49,6 @@ _NEGATIVE_KEYWORDS: set[str] = {
 # =====================================================================
 # Sentiment result
 # =====================================================================
-
-
-@dataclass(frozen=True, slots=True)
-class SentimentResult:
-    """Immutable result from a sentiment analysis call."""
-
-    score: float  # -1.0 (bearish) to 1.0 (bullish)
-    label: Literal["POSITIVE", "NEGATIVE", "NEUTRAL"]
 
 
 # =====================================================================

@@ -192,16 +192,9 @@ class Settings:
     log_level: str = "INFO"
     project_root: Path = _PROJECT_ROOT
 
-    # -- Capital allocation ($50 split) -----------------------------------
-    crypto_allocation: float = 0.75         # 75 % → ~$37.50 for altcoins
-    stock_allocation: float = 0.25          # 25 % → ~$12.50 for equities
-    min_trade_amount_crypto: float = 5.0    # Binance min ≈ $5-$10
-    min_trade_amount_stock: float = 5.0     # Alpaca fractional min
-    fractional_shares: bool = True          # Alpaca fractional-share orders
-
     # -- Execution model --------------------------------------------------
-    # Single source of truth for trading costs. Paper fills, the backtester and
-    # the research lab all use these so paper results are comparable with
+    # Single source of truth for trading costs. Paper fills and the research
+    # lab (backtest/edge_lab.py) use these so paper results are comparable with
     # backtests (Binance spot taker fee 0.10 % per side + 0.05 % slippage).
     fee_rate: float = 0.001
     slippage_rate: float = 0.0005
@@ -219,12 +212,8 @@ class Settings:
     # daily close is below its 200-day SMA — the rule validated in edge_lab).
     regime_gate: str = "enforce"
 
-    # -- Timeframes -------------------------------------------------------
-    timeframes: tuple[str, ...] = ("1m", "5m", "15m", "1h", "4h")
-
     # -- Persistence ------------------------------------------------------
     db_url: str = f"sqlite+aiosqlite:///{_PROJECT_ROOT / 'data' / 'tradebot.db'}"
-    redis_url: str = "redis://localhost:6379/0"
 
     # -- Dashboard --------------------------------------------------------
     dashboard_host: str = "127.0.0.1"
@@ -264,11 +253,6 @@ class Settings:
         return cls(
             trading_mode=trading_mode,
             initial_capital=_env_float("INITIAL_CAPITAL", 1000.0),
-            crypto_allocation=_env_float("CRYPTO_ALLOCATION", 0.75),
-            stock_allocation=_env_float("STOCK_ALLOCATION", 0.25),
-            min_trade_amount_crypto=_env_float("MIN_TRADE_CRYPTO", 5.0),
-            min_trade_amount_stock=_env_float("MIN_TRADE_STOCK", 5.0),
-            fractional_shares=_env_bool("FRACTIONAL_SHARES", default=True),
             fee_rate=_env_float("FEE_RATE", 0.001),
             slippage_rate=_env_float("SLIPPAGE_RATE", 0.0005),
             long_only=_env_bool("LONG_ONLY", default=True),
@@ -280,7 +264,6 @@ class Settings:
                 "DATABASE_URL",
                 f"sqlite+aiosqlite:///{_PROJECT_ROOT / 'data' / 'tradebot.db'}",
             ),
-            redis_url=_env("REDIS_URL", "redis://localhost:6379/0"),
             dashboard_host=_env("DASHBOARD_HOST", "127.0.0.1"),
             dashboard_port=_env_int("DASHBOARD_PORT", 8000),
             dashboard_token=_env("DASHBOARD_TOKEN", ""),
@@ -296,7 +279,9 @@ class Settings:
                 secret_key=_env("ALPACA_SECRET_KEY"),
                 paper=_env_bool("ALPACA_PAPER", default=True),
             ),
-            risk=RiskSettings(),
+            # MIN_TRADE_CRYPTO is the exchange minimum order size; it used to be
+            # read into a field nothing used, now it drives the real check.
+            risk=RiskSettings(min_order_value_usd=_env_float("MIN_TRADE_CRYPTO", 5.0)),
             sentiment=SentimentSettings(
                 enabled=_env_bool("SENTIMENT_ENABLED", default=False),
                 gate=_env_bool("SENTIMENT_GATE", default=False),
@@ -347,16 +332,6 @@ class Settings:
         )
 
     @property
-    def crypto_capital(self) -> float:
-        """Capital allocated to crypto trading."""
-        return self.initial_capital * self.crypto_allocation
-
-    @property
-    def stock_capital(self) -> float:
-        """Capital allocated to stock trading."""
-        return self.initial_capital * self.stock_allocation
-
-    @property
     def is_real_money_trading(self) -> bool:
         """True when orders would hit a REAL (non-testnet) exchange account.
 
@@ -384,8 +359,7 @@ class Settings:
 
     def __repr__(self) -> str:  # noqa: D105
         return (
-            f"Settings(mode={self.trading_mode!r}, capital=${self.initial_capital:.2f} "
-            f"[crypto=${self.crypto_capital:.2f}/stocks=${self.stock_capital:.2f}], "
+            f"Settings(mode={self.trading_mode!r}, capital=${self.initial_capital:.2f}, "
             f"binance_testnet={self.binance.testnet}, alpaca_paper={self.alpaca.paper})"
         )
 

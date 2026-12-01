@@ -64,14 +64,6 @@ class TrendBreakoutStrategy(BaseStrategy):
             out = df
         return out
 
-    def _atr(self, df: pd.DataFrame) -> pd.Series:
-        pc = df["close"].shift(1)
-        tr = pd.concat(
-            [df["high"] - df["low"], (df["high"] - pc).abs(), (df["low"] - pc).abs()],
-            axis=1,
-        ).max(axis=1)
-        return tr.ewm(span=self.config["atr_period"], adjust=False).mean()
-
     def coin_trend_ok(self, df: pd.DataFrame) -> bool | None:
         """Previous completed day's close above its daily SMA (as in the lab).
 
@@ -98,7 +90,7 @@ class TrendBreakoutStrategy(BaseStrategy):
         x = self._indexed(df)
         close = x["close"]
         hh = x["high"].rolling(n).max().shift(1)
-        atr = self._atr(x)
+        atr = self.calc_atr(x, self.config["atr_period"])
         c, h_prev, a = float(close.iloc[-1]), float(hh.iloc[-1]), float(atr.iloc[-1])
         if not np.isfinite(h_prev) or not np.isfinite(a) or a <= 0:
             return self._hold_signal(symbol)
@@ -157,6 +149,6 @@ class TrendBreakoutStrategy(BaseStrategy):
     def update_stop(self, df: pd.DataFrame, position: Position) -> float:
         """Chandelier trailing stop; never lowers the stop."""
         x = self._indexed(df)
-        atr = float(self._atr(x).iloc[-1])
+        atr = float(self.calc_atr(x, self.config["atr_period"]).iloc[-1])
         candidate = float(x["close"].iloc[-1]) - self.config["trail_atr"] * atr
         return max(position.stop_loss, candidate)

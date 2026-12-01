@@ -2,11 +2,12 @@
 """
 Edge lab — fast, honest, long-only evaluation of candidate strategies.
 
-Why a separate tool: ``backtest/backtester.py`` copies the whole history on
-every bar (O(n^2), unusable on multi-year 15m data) and never calls the
-strategies' ``should_enter`` gate, so it does not measure what the live engine
-trades. This lab computes the signals vectorised over the full history, then
-replays trades bar by bar with the same execution model as the paper engine:
+This replaced the old ``backtest/backtester.py`` (removed 2026-12-01): it
+copied the whole history on every bar (O(n^2), unusable on multi-year 15m
+data) and never called the strategies' ``should_enter`` gate, so it did not
+measure what the live engine trades. This lab computes the signals vectorised
+over the full history, then replays trades bar by bar with the same execution
+model as the paper engine:
 
 * signal on a CLOSED bar  -> entry at the NEXT bar's open (+ slippage)
 * stop-loss / take-profit checked against every later bar's high/low; if a bar
@@ -31,7 +32,7 @@ import argparse
 import itertools
 import json
 import sys
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 

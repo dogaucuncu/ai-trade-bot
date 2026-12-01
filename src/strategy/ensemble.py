@@ -28,7 +28,6 @@ Usage
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime, timezone
 from typing import Any
 
 import pandas as pd
@@ -221,23 +220,6 @@ class EnsembleStrategy(BaseStrategy):
         return should
 
     # ------------------------------------------------------- dynamic weights
-
-    def record_strategy_result(
-        self, strategy_name: str, pnl_pct: float
-    ) -> None:
-        """Record a trade result to feed the dynamic weight adjustment.
-
-        Parameters
-        ----------
-        strategy_name : str
-            Name of the strategy that produced the trade.
-        pnl_pct : float
-            Percentage return of the closed trade.
-        """
-        history = self._recent_pnl[strategy_name]
-        history.append(pnl_pct)
-        if len(history) > self._max_pnl_history:
-            history.pop(0)
 
     def update_weights(self) -> None:
         """Re-balance strategy weights based on recent performance.

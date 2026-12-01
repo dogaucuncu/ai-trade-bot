@@ -352,3 +352,33 @@ def test_superseded_loop_stops_and_leaves_new_run_alive():
 
     assert _run(go()) is True
     assert overlaps[0] == 1
+
+
+# ------------------------------------------------------------ lean-audit fixes
+
+def test_manual_emergency_stop_survives_next_tick_and_closes_positions():
+    from src.risk.circuit_breaker import BreakerState
+    eng = _engine()
+    _run(eng._process_signal(_buy(price=100.0), price=100.0))
+    eng.circuit_breaker.trigger_emergency_stop("dashboard")
+    eng._fetch_data = AsyncMock(return_value=_bars([(100.0, 100.5, 99.5, 100.0)]))
+    _run(eng._tick(1))                       # check_all() runs first inside the tick
+    assert eng._positions == {}              # positions really closed
+    assert eng.circuit_breaker.state == BreakerState.EMERGENCY  # entries stay blocked
+    eng.circuit_breaker.reset()
+    eng.circuit_breaker.check_all(balance=1000.0)
+    assert eng.circuit_breaker.state == BreakerState.NORMAL
+
+
+def test_peak_equity_is_not_faked_after_a_losing_day():
+    from src.risk.manager import RiskManager
+    rm = RiskManager(capital=1000.0)
+    rm.update_peak_equity(1000.0)
+    rm._daily_pnl = 0.0                      # new day; earlier days lost $100
+    rm.close_position("x", 50.0)             # today +$50 -> real equity $950
+    assert rm.peak_equity == 1000.0          # was set to 1050 before the fix
+
+
+def test_unknown_timeframe_is_rejected_not_silently_1m():
+    eng = _engine()
+    assert _run(eng._fetch_data("SOL/USDT", "7m")) is None
