@@ -83,6 +83,9 @@ class Trade(Base):
     strategy: str = Column(String(60), nullable=False, default="manual")
     pnl: float = Column(Float, nullable=True)               # realised P&L
     status: str = Column(String(20), nullable=False, default="filled")
+    # paper | live. Rows written before 2026-12-01 have NULL and are excluded
+    # from the restart cash rebuild (they predate the fee-aware accounting).
+    mode: str = Column(String(10), nullable=True)
 
     def __repr__(self) -> str:
         return (
@@ -155,6 +158,10 @@ class OpenPosition(Base):
     # Exchange order id of the resting protective stop-loss (live mode). Persisted
     # so a restart can cancel it before closing — avoids an orphaned opposite fill.
     stop_order_id: str = Column(String(40), nullable=True)
+    # Entry fee already paid (USD) and the timeframe the strategy trades on —
+    # needed after a restart for net P&L and for evaluating exits correctly.
+    fees_paid: float = Column(Float, nullable=True, default=0.0)
+    timeframe: str = Column(String(8), nullable=True, default="15m")
 
     def __repr__(self) -> str:
         return (
@@ -219,6 +226,17 @@ class Storage:
                 text("ALTER TABLE open_positions ADD COLUMN stop_order_id VARCHAR(40)")
             )
             logger.info("[storage] Migrated: added open_positions.stop_order_id")
+        trade_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(trades)"))}
+        if "mode" not in trade_cols:
+            conn.execute(text("ALTER TABLE trades ADD COLUMN mode VARCHAR(10)"))
+            logger.info("[storage] Migrated: added trades.mode")
+        for name, ddl in (
+            ("fees_paid", "FLOAT DEFAULT 0.0"),
+            ("timeframe", "VARCHAR(8) DEFAULT '15m'"),
+        ):
+            if name not in cols:
+                conn.execute(text(f"ALTER TABLE open_positions ADD COLUMN {name} {ddl}"))
+                logger.info("[storage] Migrated: added open_positions.{}", name)
 
     async def close(self) -> None:
         """Dispose of the engine connection pool."""
@@ -362,6 +380,7 @@ class Storage:
         strategy: str = "manual",
         pnl: float | None = None,
         status: str = "filled",
+        mode: str | None = None,
     ) -> int:
         """Persist a single executed trade and return its row id."""
         trade = Trade(
@@ -373,6 +392,7 @@ class Storage:
             strategy=strategy,
             pnl=pnl,
             status=status,
+            mode=mode,
         )
         async with self._session_factory() as session:
             session.add(trade)
@@ -407,6 +427,7 @@ class Storage:
                 "strategy": t.strategy,
                 "pnl": t.pnl,
                 "status": t.status,
+                "mode": t.mode,
             }
             for t in rows
         ]
@@ -482,14 +503,18 @@ class Storage:
         limit: int = 100_000,
         since: Optional[dt.datetime] = None,
     ) -> list[dict]:
-        """Return equity snapshots in chronological order."""
-        stmt = select(EquitySnapshot).order_by(EquitySnapshot.timestamp.asc()).limit(limit)
+        """Return the most recent *limit* equity snapshots, oldest first.
+
+        (Ordering ascending before LIMIT used to return the OLDEST rows, so a
+        long run's dashboard chart froze at its first ``limit`` points.)
+        """
+        stmt = select(EquitySnapshot).order_by(EquitySnapshot.timestamp.desc()).limit(limit)
         if since is not None:
             stmt = stmt.where(EquitySnapshot.timestamp >= since)
 
         async with self._session_factory() as session:
             result = await session.execute(stmt)
-            rows: Sequence[EquitySnapshot] = result.scalars().all()
+            rows: Sequence[EquitySnapshot] = list(reversed(result.scalars().all()))
 
         return [
             {
@@ -521,6 +546,8 @@ class Storage:
         strategy: str = "manual",
         value_usd: float = 0.0,
         stop_order_id: str | None = None,
+        fees_paid: float = 0.0,
+        timeframe: str = "15m",
     ) -> None:
         """Insert or replace an open-position row."""
         async with self._session_factory() as session:
@@ -541,6 +568,8 @@ class Storage:
                     strategy=strategy,
                     value_usd=value_usd,
                     stop_order_id=stop_order_id,
+                    fees_paid=fees_paid,
+                    timeframe=timeframe,
                 )
             )
             await session.commit()
@@ -574,6 +603,21 @@ class Storage:
                 "strategy": r.strategy,
                 "value_usd": r.value_usd,
                 "stop_order_id": r.stop_order_id,
+                "fees_paid": r.fees_paid or 0.0,
+                "timeframe": r.timeframe or "15m",
             }
             for r in rows
         ]
+
+    async def get_realized_pnl(self, mode: str | None = None) -> float:
+        """Sum of realised net P&L, used to rebuild the paper balance on
+        restart. With *mode*, only trades recorded in that mode count (rows
+        without a mode predate the fee-aware accounting and are ignored)."""
+        from sqlalchemy import func
+
+        stmt = select(func.coalesce(func.sum(Trade.pnl), 0.0))
+        if mode is not None:
+            stmt = stmt.where(Trade.mode == mode)
+        async with self._session_factory() as session:
+            result = await session.execute(stmt)
+            return float(result.scalar_one())

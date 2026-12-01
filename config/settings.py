@@ -93,7 +93,12 @@ class BinanceSettings:
     #   MATIC     (migrated to POL; Binance delisting/rebrand risk)
     # When scaling up, BTC/USDT and ETH/USDT are the natural additions
     # (deepest liquidity, lowest slippage). Override via CRYPTO_SYMBOLS env.
+    # 2026-12-01: BTC and ETH added. With the 4h trend_breakout system the
+    # 7-coin portfolio (30 % exposure spread evenly) had walk-forward OOS PF
+    # 1.75 vs 1.73, max drawdown 8.5 % vs 10.7 %, and ~59 vs ~38 trades/year.
     default_pairs: tuple[str, ...] = (
+        "BTC/USDT",
+        "ETH/USDT",
         "SOL/USDT",
         "AVAX/USDT",
         "XRP/USDT",
@@ -126,11 +131,18 @@ class RiskSettings:
 
     max_risk_per_trade: float = 0.02        # 2 % of capital per trade (~$1)
     daily_loss_limit: float = 0.03          # 3 % max daily drawdown
-    max_open_positions: int = 3             # reduced for $50 capital
-    max_crypto_positions: int = 2           # 2 crypto slots
-    max_stock_positions: int = 1            # 1 stock slot
+    # One position per coin, 30 % total exposure (7 coins x ~4.3 %). Validated in
+    # backtest/validate_trend.py: at equal exposure, holding every breakout
+    # (cap 5) beat a cap of 2 or 3 (OOS PF 1.73 vs 1.13 / 1.32) — the cap
+    # skipped the best trades. Total exposure, not the count, bounds the
+    # correlated risk.
+    max_open_positions: int = 7
+    max_crypto_positions: int = 7
+    max_stock_positions: int = 1            # stocks are off by default
     max_portfolio_exposure: float = 0.30    # 30 % of capital in market
     max_drawdown: float = 0.15              # 15 % absolute max drawdown
+    min_order_value_usd: float = 5.0        # exchange minimum notional
+    min_confidence: float = 0.45            # reject low-confidence signals
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,7 +188,7 @@ class Settings:
 
     # -- General ----------------------------------------------------------
     trading_mode: Literal["paper", "live"] = "paper"
-    initial_capital: float = 50.0
+    initial_capital: float = 1000.0
     log_level: str = "INFO"
     project_root: Path = _PROJECT_ROOT
 
@@ -186,6 +198,26 @@ class Settings:
     min_trade_amount_crypto: float = 5.0    # Binance min ≈ $5-$10
     min_trade_amount_stock: float = 5.0     # Alpaca fractional min
     fractional_shares: bool = True          # Alpaca fractional-share orders
+
+    # -- Execution model --------------------------------------------------
+    # Single source of truth for trading costs. Paper fills, the backtester and
+    # the research lab all use these so paper results are comparable with
+    # backtests (Binance spot taker fee 0.10 % per side + 0.05 % slippage).
+    fee_rate: float = 0.001
+    slippage_rate: float = 0.0005
+    # Spot account: a SELL signal can only close an existing long, never open
+    # a short (a spot account cannot sell what it does not hold).
+    long_only: bool = True
+    # Minutes to wait after closing a position before re-entering the same
+    # symbol (prevents re-buying the same stretched move every 15m slot).
+    reentry_cooldown_min: int = 30
+    # US equities via Alpaca. Off by default: the crypto paper test must be
+    # measured on its own first. The code stays; set STOCKS_ENABLED=true.
+    stocks_enabled: bool = False
+    # Market-regime gate for crypto longs: off | observe | enforce
+    # (see src/risk/regime_gate.py; enforce blocks new longs while BTC's last
+    # daily close is below its 200-day SMA — the rule validated in edge_lab).
+    regime_gate: str = "enforce"
 
     # -- Timeframes -------------------------------------------------------
     timeframes: tuple[str, ...] = ("1m", "5m", "15m", "1h", "4h")
@@ -231,12 +263,18 @@ class Settings:
 
         return cls(
             trading_mode=trading_mode,
-            initial_capital=_env_float("INITIAL_CAPITAL", 50.0),
+            initial_capital=_env_float("INITIAL_CAPITAL", 1000.0),
             crypto_allocation=_env_float("CRYPTO_ALLOCATION", 0.75),
             stock_allocation=_env_float("STOCK_ALLOCATION", 0.25),
             min_trade_amount_crypto=_env_float("MIN_TRADE_CRYPTO", 5.0),
             min_trade_amount_stock=_env_float("MIN_TRADE_STOCK", 5.0),
             fractional_shares=_env_bool("FRACTIONAL_SHARES", default=True),
+            fee_rate=_env_float("FEE_RATE", 0.001),
+            slippage_rate=_env_float("SLIPPAGE_RATE", 0.0005),
+            long_only=_env_bool("LONG_ONLY", default=True),
+            reentry_cooldown_min=_env_int("REENTRY_COOLDOWN_MIN", 30),
+            stocks_enabled=_env_bool("STOCKS_ENABLED", default=False),
+            regime_gate=_env("REGIME_GATE", "enforce").lower(),
             log_level=_env("LOG_LEVEL", "INFO").upper(),
             db_url=_env(
                 "DATABASE_URL",

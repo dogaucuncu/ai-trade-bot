@@ -2,56 +2,53 @@
 # AI Trade Bot — Python Dependencies
 # ============================================================
 # Install:  pip install -r requirements.txt
-# Versions are PINNED to the known-working set in this environment.
+# Versions are PINNED to the set verified on 2026-12-01 (Python 3.13):
+# 32 offline tests pass, all modules import, the research lab reproduces
+# the same numbers, and a live-data paper smoke run works.
 # Bump deliberately (test after) rather than floating with >=.
 # ============================================================
 
 # --- Exchange Connectivity ---
-ccxt==4.5.54                  # Unified crypto-exchange API (Binance, etc.)
-alpaca-py==0.43.4             # Alpaca Markets SDK for US equities
+ccxt==4.5.95                  # Unified crypto-exchange API (Binance, etc.)
+alpaca-py==0.45.0             # Alpaca Markets SDK for US equities (stocks off by default)
 
 # --- Data & Analysis ---
-pandas==3.0.3                 # DataFrames / time-series wrangling
-numpy==2.4.6                  # Numerical computing
+pandas==3.1.2                 # DataFrames / time-series wrangling
+numpy==2.5.5                  # Numerical computing
 ta==0.11.0                    # Technical-analysis indicators library
 
 # --- Async / Networking ---
-websockets==16.0              # WebSocket client (Binance streams)
-aiohttp==3.14.3               # Async HTTP client
-truststore==0.10.4            # Use OS cert store for TLS (intercepted networks)
+websockets==17.4              # WebSocket client (Binance streams; new asyncio API)
+aiohttp==3.14.5               # Async HTTP client
+truststore==0.10.5            # Use OS cert store for TLS (intercepted networks)
 
 # --- Persistence ---
-sqlalchemy==2.0.49            # ORM / SQL toolkit (async support)
+# SQLAlchemy 2.1 no longer installs greenlet by default; the async engine
+# needs the [asyncio] extra or every DB call fails at import time.
+sqlalchemy[asyncio]==2.1.9    # ORM / SQL toolkit (async support)
 aiosqlite==0.22.1             # Async SQLite driver for SQLAlchemy
-redis==7.4.0                  # Redis client (caching / pub-sub)
 
-# --- Scheduling ---
-schedule==1.2.2               # Simple job scheduling
-apscheduler==3.11.2           # Advanced scheduling (cron-like)
-
-# --- Machine Learning ---
-torch==2.12.0                 # PyTorch deep-learning framework
-scikit-learn==1.8.0           # MinMaxScaler, classification metrics
-transformers==5.8.1           # Hugging Face Transformers
+# --- Machine Learning (ML strategy currently disabled) ---
+torch==2.15.0                 # PyTorch deep-learning framework
+scikit-learn==1.9.1           # MinMaxScaler, classification metrics
 
 # --- Web / API ---
-fastapi==0.136.1              # Async web framework (dashboard API)
-uvicorn==0.47.0               # ASGI server for FastAPI
-jinja2==3.1.6                 # HTML templating
-python-jose==3.5.0            # JWT authentication
+fastapi==0.165.0              # Async web framework (dashboard API)
+uvicorn==0.55.0               # ASGI server for FastAPI
+jinja2==3.1.6                 # HTML templating (dashboard page)
 
 # --- Notifications ---
-aiosmtplib==5.1.1             # Async SMTP e-mail sending
+aiosmtplib==5.1.3             # Async SMTP e-mail sending
 
 # --- Visualization ---
-plotly==6.7.0                 # Interactive charting
+plotly==7.2.0                 # Interactive charting (backtest reports)
 
 # --- Configuration ---
-python-dotenv==1.2.2          # Load .env files into os.environ
+python-dotenv==1.2.4          # Load .env files into os.environ
 
 # --- Logging ---
-loguru==0.7.3                 # Modern structured logging
+loguru==0.8.0                 # Modern structured logging
 
 # --- Testing ---
-pytest==9.0.3                 # Test runner
-pytest-asyncio==1.3.0         # Async test support for pytest
+pytest==9.2.0                 # Test runner
+pytest-asyncio==1.5.0         # Async test support for pytest
