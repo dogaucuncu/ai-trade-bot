@@ -287,65 +287,7 @@ class OrderManager:
         """Return all orders that are still active."""
         return [o for o in self._orders.values() if o.is_active]
 
-    def get_order(self, order_id: str) -> Order | None:
-        """Look up an order by its internal ID."""
-        return self._orders.get(order_id)
-
-    def get_orders_for_symbol(self, symbol: str) -> list[Order]:
-        """Return all orders (any status) for a given symbol."""
-        return [o for o in self._orders.values() if o.symbol == symbol]
-
     # --------------------------------------------------- trailing stop update
-
-    async def update_trailing_stop(
-        self,
-        order_id: str,
-        new_stop: float,
-        executor: ExecutorProtocol,
-    ) -> bool:
-        """Cancel the old stop-loss order and place a new one at *new_stop*.
-
-        Returns
-        -------
-        bool
-            ``True`` if the new stop was successfully placed.
-        """
-        order = self._orders.get(order_id)
-        if order is None:
-            logger.warning("[orders] Cannot update stop — unknown order {}", order_id)
-            return False
-
-        # Cancel existing SL order
-        cancelled = await self.cancel_order(order_id, executor)
-        if not cancelled and order.is_active:
-            return False
-
-        # Place new stop-loss
-        side_str = "sell" if order.side == TradeAction.BUY else "buy"
-        try:
-            result = await executor.place_stop_loss(
-                order.symbol, side_str, order.quantity, new_stop
-            )
-            new_order = Order(
-                symbol=order.symbol,
-                side=order.side,
-                order_type=OrderType.STOP_LOSS,
-                price=new_stop,
-                quantity=order.quantity,
-                stop_price=new_stop,
-                exchange_order_id=result.get("id"),
-                status=OrderStatus.SUBMITTED,
-                metadata={"parent_order": order_id, "trailing_stop": True},
-            )
-            self._orders[new_order.order_id] = new_order
-            logger.info(
-                "[orders] Updated trailing stop for {} → {:.6f}",
-                order.symbol, new_stop,
-            )
-            return True
-        except Exception as exc:
-            logger.error("[orders] Trailing stop update failed — {}", exc)
-            return False
 
     # -------------------------------------------------------------- summary
 

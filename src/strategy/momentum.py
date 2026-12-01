@@ -24,7 +24,6 @@ Usage
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from typing import Any
 
 import pandas as pd
@@ -109,8 +108,6 @@ class MomentumStrategy(BaseStrategy):
         ema_slow = self.calc_ema(close, self.config["ema_slow"])
         cur_ema_fast = float(ema_fast.iloc[-1])
         cur_ema_slow = float(ema_slow.iloc[-1])
-        prev_ema_fast = float(ema_fast.iloc[-2])
-        prev_ema_slow = float(ema_slow.iloc[-2])
 
         atr = self.calc_atr(df, self.config["atr_period"])
         cur_atr = float(atr.iloc[-1])

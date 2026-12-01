@@ -63,7 +63,7 @@
 - **Breakout** (1h, hacim onaylı eski sürüm) — **KAPALI** (PF<1)
 - **Scalping & Momentum** — Uygulanmış ama **varsayılan olarak KAPALI** (dürüst backtestlerde komisyon sonrası para kaybediyorlardı — bkz. [Dürüst Backtesting](#dürüst-backtesting--edge-durumu))
 - **Ensemble** — Ağırlıklı oylama altyapısı (opsiyonel)
-- **Parametre Optimizasyonu** — `backtest/optimize.py` ile in-sample/out-of-sample bölmeli grid-search + overfit uyarısı
+- **Strateji Doğrulama** — `backtest/edge_lab.py` (parametre ızgarası, walk-forward, 2× maliyet stresi) ve `backtest/validate_trend.py` (evren dışı coin, portföy sınırı, residual-edge girdisi)
 
 ### Dürüst Backtesting Altyapısı
 - **Leak-free walk-forward** — Model her fold'da geçmişte eğitilip yalnızca görülmemiş gelecekte test edilir
@@ -143,7 +143,6 @@ AI-Trade-Bot/
 ├── run_bot.py                  # Geriye uyumluluk: main.py'ye yönlendirir (tek giriş noktası)
 ├── train_model.py              # ML model eğitim scripti (coin başına, 15m, küçük model)
 ├── paper_report.py             # Paper/live performans raporu (DB'den, dürüst metrikler)
-├── run_backtest.py             # (eski) tekli strateji backtest scripti
 ├── requirements.txt            # Python bağımlılıkları
 │
 ├── config/                     # Konfigürasyon
@@ -163,7 +162,6 @@ AI-Trade-Bot/
 │   │   ├── collector.py        # OHLCV veri toplayıcı (Binance + Alpaca/IEX)
 │   │   ├── news_feed.py        # Haber başlıkları (keyless RSS + Alpaca News)
 │   │   ├── storage.py          # SQLite async depolama (SQLAlchemy)
-│   │   └── websocket_feed.py   # Binance WebSocket canlı veri akışı
 │   │
 │   ├── indicators/             # Teknik göstergeler
 │   │   └── technical.py        # RSI, MACD, Bollinger, EMA, ATR, vb.
@@ -189,7 +187,7 @@ AI-Trade-Bot/
 │   │   ├── manager.py          # Risk kontrol merkezi
 │   │   ├── circuit_breaker.py  # Circuit breaker (4 durum)
 │   │   ├── sentiment_gate.py   # Haber/sentiment risk kapısı (Claude'suz, opt-in)
-│   │   └── position_sizer.py   # Kelly Criterion pozisyon boyutlandırma
+│   │   └── regime_gate.py      # BTC piyasa rejimi kapısı (trend_breakout'un parçası)
 │   │
 │   └── execution/              # Emir yürütme
 │       ├── order_manager.py    # Emir yönetim sistemi
@@ -207,24 +205,25 @@ AI-Trade-Bot/
 ├── backtest/                   # Backtesting & değerlendirme
 │   ├── __init__.py
 │   ├── metrics.py              # Timeframe-bilinçli risk metrikleri + buy&hold
-│   ├── backtester.py           # Strateji backtester (Plotly raporları)
+│   ├── fetch_history.py        # Binance'ten çok yıllık mum verisi (önbellekli)
+│   ├── edge_lab.py             # Canlı motorla aynı kurallarda hızlı strateji laboratuvarı
+│   ├── validate_trend.py       # trend_breakout stres testleri (walk-forward, portföy, alfa)
 │   ├── walkforward_ml.py       # Dürüst leak-free walk-forward ML backtest (--all)
-│   ├── strategy_eval.py        # Kural-bazlı stratejileri coinlerde dürüst ölç
-│   ├── optimize.py             # Parametre grid-search (IS/OOS + overfit uyarısı)
-│   ├── robustness.py           # Seed + eşik sağlamlık testi (edge gerçek mi?)
 │   └── results/                # Sonuç dosyaları (git'e dahil DEĞİL)
 │
 ├── models/                     # Eğitilmiş ML modelleri (train_model.py üretir)
 │   └── <COIN>_<TF>/            # ör. DOGE_USDT_15m/ (ağırlıklar git'e dahil DEĞİL)
 │
 ├── data/                       # Veritabanı
-│   └── tradebot.db             # SQLite — candles, trades, equity, açık pozisyonlar (git'e dahil DEĞİL)
+│   ├── tradebot.db             # SQLite — işlemler, equity, açık pozisyonlar (git'e dahil DEĞİL)
+│   └── klines/                 # backtest.fetch_history önbelleği (git'e dahil DEĞİL)
 │
 ├── logs/                       # Log dosyaları (git'e dahil DEĞİL)
 │
-└── tests/                      # Test dosyaları
-    ├── test_api.py             # API bağlantı testleri
-    └── test_strategy.py        # Strateji testleri
+├── smoke_live.py               # Canlı veriyle bağlantı + strateji kontrolü (emir yok)
+├── test_trend_breakout.py      # Strateji = laboratuvar eşlik testi (ağsız)
+├── test_paper_accounting.py    # Paper muhasebe, rejim kapısı, motor testleri (ağsız)
+└── test_enhancements.py        # Haber/duygu kapısı ve eski strateji testleri (ağsız)
 ```
 
 ---
@@ -238,7 +237,6 @@ AI-Trade-Bot/
 | **Python** | 3.12+ (önerilen 3.13) | Evet | [python.org](https://www.python.org/downloads/) |
 | **pip** | Son sürüm | Evet | Python ile birlikte gelir |
 | **Git** | 2.40+ | Evet | [git-scm.com](https://git-scm.com/download/win) |
-| **Redis** | 7.0+ | Opsiyonel | [redis.io](https://redis.io/downloads/) |
 | **NVIDIA CUDA** | 11.8+ | Opsiyonel | [developer.nvidia.com](https://developer.nvidia.com/cuda-downloads) |
 
 ### 1. Repoyu Klonlayın
@@ -275,24 +273,7 @@ pip install -r requirements.txt
 > ```
 > GPU yoksa PyTorch otomatik olarak CPU modunda çalışır.
 
-### 4. Redis Kurulumu (Opsiyonel)
-
-Redis, caching ve pub-sub için kullanılır. Bot Redis olmadan da çalışır.
-
-```bash
-# Windows (WSL veya Docker ile)
-docker run -d --name redis -p 6379:6379 redis:latest
-
-# Linux
-sudo apt install redis-server
-sudo systemctl start redis
-
-# macOS
-brew install redis
-brew services start redis
-```
-
-### 5. Ortam Değişkenlerini Ayarlayın
+### 4. Ortam Değişkenlerini Ayarlayın
 
 ```bash
 # .env.example dosyasını kopyalayın
@@ -315,16 +296,20 @@ Tüm ayarlar `config/.env` dosyasından yüklenir. Önemli parametreler:
 |-----------|-----------|----------|
 | `TRADING_MODE` | `paper` | `paper` (simülasyon) veya `live` (gerçek) |
 | `CONFIRM_LIVE_TRADING` | `false` | **Gerçek-para güvenlik kilidi.** `live` + `BINANCE_TESTNET=false` iken `true` olmadan bot başlamayı reddeder (kazara canlıya geçişi engeller) |
-| `INITIAL_CAPITAL` | `50.0` | Başlangıç sermayesi (USD) |
-| `CRYPTO_SYMBOLS` | `SOL/USDT,AVAX/USDT,XRP/USDT,ADA/USDT,DOGE/USDT` | İşlenecek coinler (virgülle) |
-| `CRYPTO_ALLOCATION` | `0.75` | Kripto'ya ayrılan oran (%75) |
-| `STOCK_ALLOCATION` | `0.25` | Hisse senedine ayrılan oran (%25) |
+| `INITIAL_CAPITAL` | `1000.0` | Başlangıç sermayesi (USD). En az ~120 $: %30 maruziyet / 7 coin, 5 $ asgari emrin üstünde kalmalı |
+| `CRYPTO_SYMBOLS` | `BTC/USDT,ETH/USDT,SOL/USDT,AVAX/USDT,XRP/USDT,ADA/USDT,DOGE/USDT` | İşlenecek coinler (virgülle) |
+| `FEE_RATE` / `SLIPPAGE_RATE` | `0.001` / `0.0005` | Paper dolumlarda ve raporlarda kullanılan ücret ve kayma (işlem başına) |
+| `LONG_ONLY` | `true` | Spot hesap: SELL yalnız açık alımı kapatır |
+| `REENTRY_COOLDOWN_MIN` | `30` | Kapanıştan sonra aynı coine yeniden giriş için bekleme (dk) |
+| `MIN_TRADE_CRYPTO` | `5.0` | Asgari emir büyüklüğü (USD) |
+| `REGIME_GATE` | `enforce` | `off` / `observe` / `enforce` — BTC 200 günlük ortalamanın altındayken yeni alım yok |
+| `STOCKS_ENABLED` | `false` | Alpaca hisse tarafı (kod duruyor, varsayılan kapalı) |
 | `LOG_LEVEL` | `INFO` | Log seviyesi (DEBUG/INFO/WARNING/ERROR) |
 | `DASHBOARD_HOST` | `127.0.0.1` | Dashboard host — localhost'ta bırakın (auth olmadan `0.0.0.0` yapmayın) |
 | `DASHBOARD_PORT` | `8000` | Dashboard port numarası |
 | `DASHBOARD_TOKEN` | _(boş)_ | Kontrol uçları (start/stop/emergency-stop) için token. Boşsa her çalıştırmada rastgele üretilir; sabit token için doldurun |
 
-> **Coin seçimi:** Varsayılan 5 likit coin. `$1000+` sermayeye çıkınca `BTC/USDT,ETH/USDT` eklemek mantıklı (en yüksek likidite). Tek satır: `CRYPTO_SYMBOLS=AVAX/USDT,SOL/USDT,DOGE/USDT`
+> **Coin seçimi:** Varsayılan 7 likit coin (BTC ve ETH dahil); trend sistemi bu evrende doğrulandı. Değiştirmek için tek satır: `CRYPTO_SYMBOLS=BTC/USDT,ETH/USDT,SOL/USDT`
 
 ### API Anahtarları (Zorunlu)
 
@@ -442,14 +427,10 @@ python -m backtest.walkforward_ml --symbol DOGE/USDT --tf 15m
 # Tüm coinlerde ML edge taraması + karşılaştırma tablosu
 python -m backtest.walkforward_ml --all --tf 15m --candles 12000 --train 6000 --test 2000
 
-# Kural-bazlı stratejileri tüm coinlerde dürüstçe ölç (PF = edge)
-python -m backtest.strategy_eval
-
-# Strateji parametrelerini tara (in-sample/out-of-sample + overfit uyarısı)
-python -m backtest.optimize --strategy vwap_reversion --symbol DOGE/USDT --tf 15m
-
-# Bir coin'in edge'i gerçek mi, şans mı? (seed + eşik sağlamlık testi)
-python -m backtest.robustness --symbol DOGE/USDT --tf 15m
+# Kural-bazlı stratejiler: veri indir, laboratuvarı çalıştır, trend sistemini sına
+python -m backtest.fetch_history
+python -m backtest.edge_lab
+python -m backtest.validate_trend
 ```
 
 ### ML Modelini Eğitme
@@ -610,11 +591,9 @@ Dashboard `http://127.0.0.1:8000` adresinde çalışır ve şunları sunar:
 python -m backtest.walkforward_ml --symbol DOGE/USDT --tf 15m
 python -m backtest.walkforward_ml --all --tf 15m --candles 12000 --train 6000 --test 2000
 
-# Kural-bazlı stratejileri tüm coinlerde ölç (PF = sizing-bağımsız edge)
-python -m backtest.strategy_eval
-
-# Sağlamlık testi: edge gerçek mi, şans mı? (seed + eşik taraması)
-python -m backtest.robustness --symbol DOGE/USDT --tf 15m
+# Kural-bazlı stratejiler (çok yıllı, ücretli, walk-forward, portföy sınırlı)
+python -m backtest.edge_lab
+python -m backtest.validate_trend
 ```
 
 ### Özellikler
@@ -690,17 +669,11 @@ Dashboard REST API endpoints:
 ## Testler
 
 ```bash
-# Tüm testleri çalıştır
-pytest
+# Tüm birim testleri (ağsız, ~6 sn)
+venv/Scripts/python.exe -m pytest -q
 
-# API bağlantı testleri
-python test_api.py
-
-# Strateji testleri (canlı veri)
-python test_strategy.py
-
-# Yeni geliştirmelerin birim testleri (offline, ağ mock'lu)
-pytest test_enhancements.py -q
+# Canlı veriyle bağlantı ve strateji kontrolü (emir göndermez)
+venv/Scripts/python.exe smoke_live.py
 ```
 
 ---

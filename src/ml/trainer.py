@@ -18,12 +18,10 @@ Usage::
 from __future__ import annotations
 
 import asyncio
-import datetime as dt
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pandas as pd
 from loguru import logger
 from sklearn.metrics import (
@@ -285,107 +283,6 @@ class ModelTrainer:
     # ------------------------------------------------------------------
     # Walk-forward validation
     # ------------------------------------------------------------------
-
-    async def walk_forward_validation(
-        self,
-        symbol: str,
-        timeframe: str = "5m",
-        lookback_days: int = 90,
-        n_splits: int = 5,
-        lookback: int = 60,
-        epochs: int = 30,
-    ) -> list[EvaluationMetrics]:
-        """Time-series walk-forward cross-validation.
-
-        The data is divided chronologically into *n_splits + 1* folds.
-        For each iteration *i*, folds 0..i are used for training and
-        fold *i+1* for testing.
-
-        Parameters
-        ----------
-        symbol:
-            Trading pair / ticker.
-        timeframe:
-            Candle interval.
-        lookback_days:
-            Total historical data to fetch.
-        n_splits:
-            Number of train/test splits.
-        lookback:
-            Sequence length.
-        epochs:
-            Training epochs per split.
-
-        Returns
-        -------
-        list[EvaluationMetrics]
-            One metrics object per split.
-        """
-        logger.info(
-            "Walk-forward validation for {} — {} splits", symbol, n_splits,
-        )
-
-        df = await self._fetch_historical(symbol, timeframe, lookback_days)
-        if df.empty:
-            logger.error("No data — aborting walk-forward validation.")
-            return []
-
-        df = TechnicalIndicators.add_all_indicators(df)
-
-        total_rows = len(df)
-        fold_size = total_rows // (n_splits + 1)
-
-        if fold_size < lookback + 20:
-            logger.error(
-                "Fold size {} too small for lookback={} — reduce n_splits "
-                "or increase lookback_days.",
-                fold_size, lookback,
-            )
-            return []
-
-        all_metrics: list[EvaluationMetrics] = []
-
-        for split in range(n_splits):
-            train_end = (split + 1) * fold_size
-            test_end = min(train_end + fold_size, total_rows)
-
-            train_df = df.iloc[:train_end]
-            test_df = df.iloc[train_end:test_end]
-
-            logger.info(
-                "Split {}/{} — train 0:{}, test {}:{}",
-                split + 1, n_splits, train_end, train_end, test_end,
-            )
-
-            predictor = LSTMPredictor()
-            try:
-                train_loader, val_loader = predictor.prepare_data(
-                    train_df, lookback=lookback,
-                )
-                predictor.train(train_loader, val_loader, epochs=epochs)
-            except ValueError as exc:
-                logger.warning("Split {} skipped: {}", split + 1, exc)
-                continue
-
-            metrics = self.evaluate(predictor, test_df, lookback=lookback)
-            all_metrics.append(metrics)
-            logger.info(
-                "Split {}/{} — accuracy={:.2%}, f1={:.2%}",
-                split + 1, n_splits, metrics.accuracy, metrics.f1,
-            )
-
-        # Summary
-        if all_metrics:
-            avg_acc = np.mean([m.accuracy for m in all_metrics])
-            avg_f1 = np.mean([m.f1 for m in all_metrics])
-            logger.info(
-                "Walk-forward complete — avg_accuracy={:.2%}, avg_f1={:.2%}",
-                avg_acc, avg_f1,
-            )
-        else:
-            logger.warning("No valid splits completed.")
-
-        return all_metrics
 
     # ------------------------------------------------------------------
     # Batch retrain

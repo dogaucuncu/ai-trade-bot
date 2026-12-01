@@ -22,7 +22,7 @@ Usage
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any
 
@@ -92,7 +92,6 @@ class RiskManager:
 
         # Open position tracking
         self._open_positions: list[dict[str, Any]] = []
-        self._trade_log: list[dict[str, Any]] = []
 
         logger.info(
             "RiskManager initialised — capital=${:.2f} max_risk={:.1%} "
@@ -313,17 +312,10 @@ class RiskManager:
         self._open_positions = [
             p for p in self._open_positions if p.get("position_id") != position_id
         ]
+        # Peak equity is tracked from the real balance (update_peak_equity is
+        # called every tick). Deriving it from today's P&L + initial capital
+        # overstated the peak after a losing day and faked a drawdown.
         self._daily_pnl += realized_pnl
-        if self._daily_pnl + self.initial_capital > self.peak_equity:
-            self.peak_equity = self._daily_pnl + self.initial_capital
-
-        self._trade_log.append(
-            {
-                "position_id": position_id,
-                "pnl": realized_pnl,
-                "closed_at": datetime.now(timezone.utc).isoformat(),
-            }
-        )
         logger.info(
             "[risk] Closed position {} PnL=${:.2f} daily_pnl=${:.2f}",
             position_id, realized_pnl, self._daily_pnl,
@@ -334,35 +326,10 @@ class RiskManager:
         self._roll_daily_pnl()
         return self._daily_pnl
 
-    def check_circuit_breaker(self, balance: float) -> tuple[bool, str]:
-        """Quick circuit-breaker check (delegates to CircuitBreaker for full logic).
-
-        Returns
-        -------
-        tuple[bool, str]
-            ``(safe, message)``
-        """
-        self._roll_daily_pnl()
-
-        daily_limit = self.initial_capital * self.config.daily_loss_limit
-        if self._daily_pnl <= -daily_limit:
-            return False, f"Daily loss limit breached: ${self._daily_pnl:.2f}"
-
-        drawdown = (self.peak_equity - balance) / self.peak_equity if self.peak_equity > 0 else 0
-        if drawdown >= self.config.max_drawdown:
-            return False, f"Max drawdown breached: {drawdown:.1%}"
-
-        return True, "OK"
-
     def update_peak_equity(self, current_equity: float) -> None:
         """Update the peak equity high-water mark."""
         if current_equity > self.peak_equity:
             self.peak_equity = current_equity
-
-    @property
-    def open_position_count(self) -> int:
-        """Number of currently tracked open positions."""
-        return len(self._open_positions)
 
     # ------------------------------------------------------------- internal
 
