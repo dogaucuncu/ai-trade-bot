@@ -45,6 +45,7 @@ from src.strategy.mean_reversion import MeanReversionStrategy
 from src.strategy.ml_strategy import MLStrategy
 from src.strategy.momentum import MomentumStrategy
 from src.strategy.scalping import ScalpingStrategy
+from src.strategy.trend_breakout import TrendBreakoutStrategy
 from src.strategy.vwap_reversion import VWAPReversionStrategy
 
 
@@ -76,17 +77,51 @@ class BotEngine:
         stock_symbols: list[str] | None = None,
         dry_run: bool = False,
         storage: Any = None,
+        *,
+        fee_rate: float = 0.001,
+        slippage_rate: float = 0.0005,
+        long_only: bool = True,
+        reentry_cooldown_min: int = 30,
+        risk_config: Any = None,
+        regime_gate: Any = None,
     ) -> None:
         self.capital = capital
         # Symbols are normally supplied by main.py from settings.binance
         # (the single source of truth). This fallback only applies to direct
         # construction without args (e.g. tests); keep it in sync with the
-        # curated default in config/settings.py.
-        self.crypto_symbols = crypto_symbols or [
-            "SOL/USDT", "AVAX/USDT", "XRP/USDT", "ADA/USDT", "DOGE/USDT",
+        # curated default in config/settings.py. An explicit empty list means
+        # "none" (e.g. stocks disabled) and must not fall back to defaults.
+        self.crypto_symbols = list(crypto_symbols) if crypto_symbols is not None else [
+            "BTC/USDT", "ETH/USDT", "SOL/USDT", "AVAX/USDT", "XRP/USDT",
+            "ADA/USDT", "DOGE/USDT",
         ]
-        self.stock_symbols = stock_symbols or ["AAPL", "MSFT"]
+        self.stock_symbols = list(stock_symbols) if stock_symbols is not None else []
         self.dry_run = dry_run
+        # Execution-cost model (paper fills) and spot-account rules.
+        self.fee_rate = fee_rate
+        self.slippage_rate = slippage_rate
+        self.long_only = long_only
+        self.reentry_cooldown_min = reentry_cooldown_min
+        # Paper account cash = initial capital + realised net P&L. Rebuilt from
+        # the trade history on start so a restart does not "forget" P&L.
+        self._paper_cash: float = capital
+        # symbol -> UTC time of the last close (re-entry cooldown).
+        self._last_close: dict[str, datetime] = {}
+        # position_id -> last time its 1m bars were checked for SL/TP touches.
+        self._last_checked: dict[str, datetime] = {}
+        # position_id -> close minute of the last bar evaluated for exits.
+        self._last_exit_eval: dict[str, int] = {}
+        # Market-regime entry gate (src.risk.regime_gate.RegimeGate) or None.
+        self._regime_gate = regime_gate
+        # True after shutdown(): a later run() must reconnect executors first.
+        self._closed = False
+        # Each run() gets a generation number; a loop whose generation is no
+        # longer current exits without touching state (dashboard Stop -> Start
+        # while a tick is in flight must not leave two loops trading). Ticks
+        # are serialised by a lock so an old in-flight tick and the new loop's
+        # first tick never run concurrently.
+        self._run_gen = 0
+        self._tick_lock = asyncio.Lock()
         # Optional persistence layer (src.data.storage.Storage). When set, the
         # engine records trades, equity snapshots and open positions so a
         # paper run can be measured and survive restarts.
@@ -96,7 +131,7 @@ class BotEngine:
         self._shutdown_event = asyncio.Event()
 
         # ---- components (initialised in initialize()) --------------------
-        self.risk_manager = RiskManager(capital=capital)
+        self.risk_manager = RiskManager(capital=capital, config=risk_config)
         self.circuit_breaker = CircuitBreaker(capital=capital)
         self.position_sizer = PositionSizer(
             max_risk_pct=0.02, min_order_usd=5.0
@@ -104,13 +139,19 @@ class BotEngine:
         self.order_manager = OrderManager(risk_manager=self.risk_manager)
 
         # ---- strategies --------------------------------------------------
-        # Evidence-based selection (see backtest/strategy_eval.py and
-        # backtest/walkforward_ml.py):
-        #   * scalping  — PF 0.2-0.4 on every coin (0.4% target can't beat
-        #                 0.2% round-trip fees) -> DISABLED.
-        #   * momentum  — PF 0.45-0.88 everywhere -> DISABLED.
-        #   * mean_reversion — only rule edge (best AVAX/SOL) -> ENABLED @15m.
-        #   * ML — only earned edge on DOGE@15m -> runs there if a model exists.
+        # Evidence-based selection. Re-validated 2026-12-01 on 2020-2026 data,
+        # long only, fees 0.1 % + slippage 0.05 % per side (backtest/edge_lab.py,
+        # backtest/validate_trend.py — results in backtest/results/):
+        #   * trend_breakout (4h) — walk-forward OOS PF 1.73, 208 trades, all OOS
+        #     years positive; BTC/ETH out-of-universe PF 1.71 -> ENABLED (paper).
+        #   * mean_reversion (15m) — PF 0.64, lost money in 7/7 years -> DISABLED.
+        #   * vwap_reversion (15m) — PF 0.66, 0/7 years -> DISABLED.
+        #     (Earlier "PF > 1" readings came from short windows that included
+        #     shorts and no slippage.)
+        #   * scalping / momentum — PF < 1 everywhere -> DISABLED.
+        #   * ML — on-disk models are stale and never validated long-only ->
+        #     DISABLED until retrained and re-tested.
+        self.trend_breakout = TrendBreakoutStrategy()
         self.scalping = ScalpingStrategy()
         self.momentum = MomentumStrategy()
         self.mean_reversion = MeanReversionStrategy()
@@ -138,7 +179,7 @@ class BotEngine:
         )
 
         # Which strategies the live loop actually runs (evidence-based).
-        self.enabled_strategies: set[str] = {"mean_reversion", "ml", "vwap_reversion"}
+        self.enabled_strategies: set[str] = {"trend_breakout"}
         # ML runs only on coins that have a trained 15m model on disk.
         self.ml_timeframe = "15m"
         self.ml_symbols: list[str] = self._symbols_with_model(
@@ -185,11 +226,37 @@ class BotEngine:
     # ---------------------------------------------------------------- init
 
     async def initialize(self) -> None:
-        """Initialise exchange connections and load markets.
+        """Initialise connections, then recover persisted state.
 
         Separated from ``__init__`` so that async setup can happen
         after construction.
         """
+        await self._connect()
+
+        # Recover any open positions persisted by a previous run.
+        await self._recover_positions()
+        # Rebuild the paper balance from realised P&L so it survives restarts.
+        await self._restore_paper_cash()
+
+        logger.info("BotEngine initialised")
+
+    async def _restore_paper_cash(self) -> None:
+        """Set paper cash = initial capital + realised P&L from the trade log."""
+        if not self.dry_run or self.storage is None:
+            return
+        try:
+            realised = await self.storage.get_realized_pnl(mode=self._mode)
+        except Exception:
+            logger.exception("[engine] Could not read realised P&L — cash = capital")
+            return
+        self._paper_cash = self.capital + realised
+        logger.info(
+            "[engine] Paper cash restored: ${:.2f} (capital ${:.2f} + realised ${:+.2f})",
+            self._paper_cash, self.capital, realised,
+        )
+
+    async def _connect(self) -> None:
+        """Create exchange executors, data collector, notifier and gates."""
         try:
             from config.settings import settings as _settings
             from src.execution.binance_exec import BinanceExecutor
@@ -259,10 +326,11 @@ class BotEngine:
             logger.warning("Sentiment gate init failed — {}", exc)
             self._sentiment_gate = None
 
-        # Recover any open positions persisted by a previous run.
-        await self._recover_positions()
+        self._closed = False
 
-        logger.info("BotEngine initialised")
+    def attach_regime_gate(self, gate: Any) -> None:
+        """Attach the market-regime entry gate (or None to disable it)."""
+        self._regime_gate = gate
 
     # ------------------------------------------------------------ main loop
 
@@ -274,18 +342,30 @@ class BotEngine:
         wall-clock 15-minute slot (:00/:15/:30/:45), i.e. just after each 15m
         candle closes — see :meth:`_tick`.
         """
+        if self._closed:
+            # Restart after shutdown() (dashboard Stop -> Start): give this run
+            # a fresh stop event (the old loop keeps its own, already-set event
+            # and exits at once) and reopen the executors closed by shutdown().
+            self._shutdown_event = asyncio.Event()
+            await self._connect()
+        self._run_gen += 1
+        gen = self._run_gen
+        stop = self._shutdown_event
         self._running = True
         self._install_signal_handlers()
 
         logger.info("=== BotEngine STARTED ===")
 
         try:
-            while self._running and not self._shutdown_event.is_set():
+            while self._running and gen == self._run_gen and not stop.is_set():
                 self._tick_count += 1
                 tick = self._tick_count
 
                 try:
-                    await self._tick(tick)
+                    async with self._tick_lock:
+                        if gen != self._run_gen:
+                            break  # superseded while waiting for the lock
+                        await self._tick(tick)
                 except Exception:
                     logger.exception("Unhandled exception in tick {}", tick)
 
@@ -297,14 +377,14 @@ class BotEngine:
                 if sleep_s <= 0:
                     sleep_s = 60.0
                 try:
-                    await asyncio.wait_for(
-                        self._shutdown_event.wait(), timeout=sleep_s
-                    )
+                    await asyncio.wait_for(stop.wait(), timeout=sleep_s)
                 except asyncio.TimeoutError:
                     pass  # normal: timeout means next tick
 
         finally:
-            await self.shutdown()
+            # Only the current loop owns shutdown; a superseded loop just ends.
+            if gen == self._run_gen:
+                await self.shutdown()
 
     async def _tick(self, tick: int) -> None:
         """Execute one iteration of the trading loop."""
@@ -344,10 +424,7 @@ class BotEngine:
         # 2. Update peak equity
         self.risk_manager.update_peak_equity(balance)
 
-        # 3. Monitor open positions first
-        await self._monitor_positions()
-
-        # 4. Run the evidence-based strategy set once per wall-clock 15-minute
+        # Run the evidence-based strategy set once per wall-clock 15-minute
         # slot. Using the real clock (not a tick counter) keeps evaluation
         # aligned to actual 15m candle closes and de-dupes if a tick repeats
         # within the same slot.
@@ -357,13 +434,30 @@ class BotEngine:
         if run_15m:
             self._last_15m_slot = slot
 
-        # Mean reversion (15m) — the only rule edge found.
+        # 3. Monitor open positions first: hard SL/TP every minute (intrabar
+        # high/low), strategy exits once per slot on the position's own
+        # timeframe.
+        await self._monitor_positions(run_strategy_exits=run_15m)
+
+        # Trend breakout (4h) — evaluated right after each 4h candle closes
+        # (00/04/08/12/16/20 UTC), i.e. in the first 15m slot of the new bar.
+        if (
+            "trend_breakout" in self.enabled_strategies
+            and run_15m
+            and slot.hour % 4 == 0
+            and slot.minute == 0
+        ):
+            await self._run_strategy_on_symbols(
+                self.trend_breakout, self.crypto_symbols, "4h", limit=600
+            )
+
+        # Mean reversion (15m) — disabled by evidence (see __init__).
         if "mean_reversion" in self.enabled_strategies and run_15m:
             await self._run_strategy_on_symbols(
                 self.mean_reversion, self.crypto_symbols, "15m"
             )
 
-        # VWAP reversion (15m) — strongest rule edge (PF>1 on all five coins).
+        # VWAP reversion (15m) — disabled by evidence (see __init__).
         if "vwap_reversion" in self.enabled_strategies and run_15m:
             await self._run_strategy_on_symbols(
                 self.vwap_reversion, self.crypto_symbols, "15m"
@@ -392,7 +486,8 @@ class BotEngine:
                 logger.debug("[engine] US market closed — skipping stock strategies")
 
         # 5. Record an equity snapshot for honest performance tracking
-        await self._record_equity(balance)
+        # Re-read the balance: positions closed during this tick changed it.
+        await self._record_equity(await self._get_balance())
 
     # -------------------------------------------------- strategy execution
 
@@ -401,6 +496,7 @@ class BotEngine:
         strategy: BaseStrategy,
         symbols: list[str],
         timeframe: str,
+        limit: int = 300,
     ) -> None:
         """Run a single strategy across a list of symbols.
 
@@ -409,7 +505,7 @@ class BotEngine:
         (open positions, risk budget) stays race-free.
         """
         frames = await asyncio.gather(
-            *(self._fetch_data(symbol, timeframe, limit=300) for symbol in symbols),
+            *(self._fetch_data(symbol, timeframe, limit=limit) for symbol in symbols),
             return_exceptions=True,
         )
 
@@ -418,11 +514,9 @@ class BotEngine:
                 if isinstance(df, Exception) or df is None or df.empty:
                     continue
 
-                # Drop the still-forming candle so strategies decide on the last
-                # CLOSED bar (Binance klines returns the in-progress candle last;
-                # acting on it means trading an incomplete bar).
-                if len(df) > 1:
-                    df = df.iloc[:-1]
+                # Decide on CLOSED bars only (drop the in-progress candle if the
+                # exchange already returned it).
+                df = self._closed_bars(df, timeframe)
 
                 # Add technical indicators before analysis
                 from src.indicators.technical import TechnicalIndicators
@@ -444,15 +538,97 @@ class BotEngine:
                     )
                     continue
 
-                await self._process_signal(signal)
+                if "timestamp" in df:
+                    signal.metadata.setdefault("bar_time", df["timestamp"].iloc[-1])
+                await self._process_signal(
+                    signal,
+                    price=float(df["close"].iloc[-1]),
+                    timeframe=timeframe,
+                )
 
             except Exception:
                 logger.exception(
                     "[engine] Error running {} on {}", strategy.name, symbol
                 )
 
-    async def _process_signal(self, signal: Signal) -> None:
-        """Risk-check and potentially execute a signal."""
+    # ------------------------------------------------------ entry helpers
+
+    def _open_position_for(self, symbol: str) -> Position | None:
+        """Return the open position on *symbol*, if any (one per symbol)."""
+        for pos in self._positions.values():
+            if pos.symbol == symbol:
+                return pos
+        return None
+
+    def _in_cooldown(self, symbol: str) -> bool:
+        """True while *symbol* is inside its post-close re-entry cooldown."""
+        last = self._last_close.get(symbol)
+        if last is None or self.reentry_cooldown_min <= 0:
+            return False
+        elapsed = (datetime.now(timezone.utc) - last).total_seconds() / 60.0
+        return elapsed < self.reentry_cooldown_min
+
+    def _entry_fill(self, side: TradeAction, price: float) -> float:
+        """Paper fill price for an entry: pay the slippage against us."""
+        if side == TradeAction.BUY:
+            return price * (1 + self.slippage_rate)
+        return price * (1 - self.slippage_rate)
+
+    def _exit_fill(self, side: TradeAction, price: float) -> float:
+        """Paper fill price for an exit (opposite side), slippage against us."""
+        if side == TradeAction.BUY:
+            return price * (1 - self.slippage_rate)
+        return price * (1 + self.slippage_rate)
+
+    async def _process_signal(
+        self,
+        signal: Signal,
+        price: float | None = None,
+        timeframe: str = "15m",
+    ) -> None:
+        """Risk-check and potentially execute a signal.
+
+        Spot rules: with ``long_only`` a SELL signal never opens a short; it
+        only closes an existing long opened by the same strategy. At most one
+        position per symbol, and no re-entry during the cooldown.
+        """
+        if price is None:
+            price = signal.metadata.get(
+                "current_price",
+                (signal.take_profit_price + signal.stop_loss_price) / 2,
+            )
+        # Make sizing use the real decision price (not the SL/TP midpoint).
+        signal.metadata.setdefault("current_price", price)
+
+        existing = self._open_position_for(signal.symbol)
+
+        exit_only = bool(signal.metadata.get("exit_only"))
+        if signal.action == TradeAction.SELL and (self.long_only or exit_only):
+            if (
+                existing is not None
+                and existing.side == TradeAction.BUY
+                and existing.strategy_name == signal.strategy_name
+            ):
+                logger.info(
+                    "[engine] {} SELL signal closes long {}",
+                    signal.strategy_name, signal.symbol,
+                )
+                await self._close_position(existing, price, reason="signal_exit")
+                self._positions.pop(existing.position_id, None)
+            else:
+                logger.debug(
+                    "[engine] SELL {} ignored — spot account cannot open shorts",
+                    signal.symbol,
+                )
+            return
+
+        if existing is not None:
+            logger.debug("[engine] {} already has an open position — skip", signal.symbol)
+            return
+        if self._in_cooldown(signal.symbol):
+            logger.debug("[engine] {} in re-entry cooldown — skip", signal.symbol)
+            return
+
         balance = await self._get_balance()
 
         # Risk validation
@@ -463,6 +639,26 @@ class BotEngine:
                 signal.action.value, signal.symbol, reason,
             )
             return
+
+        # Market-regime gate (crypto longs only). In observation mode it logs
+        # the score but never blocks.
+        if (
+            self._regime_gate is not None
+            and signal.action == TradeAction.BUY
+            and "/" in signal.symbol
+        ):
+            try:
+                allow, rreason = await self._regime_gate.allows_entry(
+                    signal.symbol, as_of=signal.metadata.get("bar_time")
+                )
+            except Exception:
+                logger.exception("[engine] Regime gate error — allowing trade")
+                allow, rreason = True, "gate error"
+            if not allow:
+                logger.info(
+                    "[engine] Trade vetoed by regime — {} — {}", signal.symbol, rreason
+                )
+                return
 
         # Sentiment risk gate (opt-in). Annotates signal.metadata["sentiment"];
         # in observation mode it only logs, in enforce mode it can veto.
@@ -479,11 +675,9 @@ class BotEngine:
                 )
                 return
 
-        # Position sizing — risk-based, scales with capital (Option A).
-        # Sizes by the actual stop-loss distance so max loss ≈ max_risk_per_trade
-        # of balance, then caps by per-position and total portfolio exposure
-        # (see RiskManager.calculate_position_size). Replaces the old Kelly path,
-        # which collapsed to the $5 minimum on every trade regardless of capital.
+        # Position sizing — risk-based, scales with capital (see
+        # RiskManager.calculate_position_size): max loss ~ max_risk_per_trade of
+        # balance, capped by per-position and total exposure budgets.
         value_usd = self.risk_manager.calculate_position_size(signal, balance)
 
         if value_usd <= 0:
@@ -491,22 +685,23 @@ class BotEngine:
             return
 
         if self.dry_run:
-            # Paper mode: simulate the position so the dashboard shows it
-            current_price = signal.metadata.get(
-                "current_price",
-                (signal.take_profit_price + signal.stop_loss_price) / 2,
-            )
-            units = value_usd / current_price if current_price > 0 else 0
+            # Paper mode: simulate a realistic fill (slippage + taker fee).
+            fill = self._entry_fill(signal.action, price)
+            units = value_usd / fill if fill > 0 else 0.0
+            entry_fee = value_usd * self.fee_rate
             pos = Position(
                 symbol=signal.symbol,
                 side=signal.action,
-                entry_price=current_price,
+                entry_price=fill,
                 quantity=units,
                 stop_loss=signal.stop_loss_price,
                 take_profit=signal.take_profit_price,
                 entry_time=datetime.now(timezone.utc),
                 strategy_name=signal.strategy_name,
+                fees_paid=entry_fee,
+                timeframe=timeframe,
             )
+            pos.update_pnl(price)
             self._positions[pos.position_id] = pos
             self.risk_manager.register_open_position(
                 symbol=pos.symbol,
@@ -516,15 +711,15 @@ class BotEngine:
             )
             await self._persist_open_position(pos, value_usd)
             logger.info(
-                "[PAPER] Simulated {} {} — ${:.2f} @ {:.6f} conf={:.2f} SL={:.6f} TP={:.6f}",
-                signal.action.value, signal.symbol, value_usd,
-                current_price, signal.confidence,
-                signal.stop_loss_price, signal.take_profit_price,
+                "[PAPER] Simulated {} {} — ${:.2f} @ {:.6f} (fee ${:.4f}) conf={:.2f} "
+                "SL={:.6f} TP={:.6f}",
+                signal.action.value, signal.symbol, value_usd, fill, entry_fee,
+                signal.confidence, signal.stop_loss_price, signal.take_profit_price,
             )
             await self._notify_trade(
                 action=signal.action.value,
                 symbol=signal.symbol,
-                price=current_price,
+                price=fill,
                 quantity=units,
                 pnl=0.0,
                 strategy=signal.strategy_name,
@@ -546,15 +741,19 @@ class BotEngine:
         )
 
         if order and order.status.value in ("SUBMITTED", "FILLED"):
+            entry = order.filled_price or order.price or price
             pos = Position(
                 symbol=signal.symbol,
                 side=signal.action,
-                entry_price=order.filled_price or order.price,
+                entry_price=entry,
                 quantity=order.quantity,
                 stop_loss=signal.stop_loss_price,
                 take_profit=signal.take_profit_price,
                 entry_time=datetime.now(timezone.utc),
                 strategy_name=signal.strategy_name,
+                # Exchange fee estimate (taker); keeps live P&L net of costs.
+                fees_paid=entry * order.quantity * self.fee_rate,
+                timeframe=timeframe,
             )
             self._positions[pos.position_id] = pos
             self.risk_manager.register_open_position(
@@ -625,17 +824,64 @@ class BotEngine:
 
     # ------------------------------------------------- position monitoring
 
-    async def _monitor_positions(self) -> None:
-        """Check each open position for exit conditions and trailing stops.
+    _TF_MINUTES = {
+        "1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30,
+        "1h": 60, "2h": 120, "4h": 240, "1d": 1440,
+    }
 
-        Prices for all open positions are fetched concurrently, then exits are
-        evaluated sequentially (closing mutates shared state).
+    @staticmethod
+    def _touch_exit(
+        pos: Position, bars: Any
+    ) -> tuple[str, float] | None:
+        """Return ``(reason, price)`` if *bars* touched the stop or target.
+
+        Uses each 1m bar's high/low (not just the close), so a wick through the
+        stop counts — like a resting stop order would. If one bar touches both,
+        the stop is assumed first (pessimistic). A bar that opens beyond the
+        stop fills at its open (gap), not at the stop price.
         """
+        for _, bar in bars.iterrows():
+            o, h, lo = float(bar["open"]), float(bar["high"]), float(bar["low"])
+            if pos.side == TradeAction.BUY:
+                if lo <= pos.stop_loss:
+                    return "stop_loss", min(o, pos.stop_loss)
+                if h >= pos.take_profit:
+                    return "take_profit", max(o, pos.take_profit)
+            else:
+                if h >= pos.stop_loss:
+                    return "stop_loss", max(o, pos.stop_loss)
+                if lo <= pos.take_profit:
+                    return "take_profit", min(o, pos.take_profit)
+        return None
+
+    async def _monitor_positions(self, run_strategy_exits: bool = True) -> None:
+        """Check open positions for exits.
+
+        * Every call: hard stop-loss / take-profit against the 1m bars since the
+          last check (intrabar high/low).
+        * When *run_strategy_exits*: the strategy's own exit rule and its
+          ``max_hold_bars`` time stop, evaluated on the position's timeframe
+          (the timeframe it was opened on), using closed bars only.
+
+        Prices are fetched concurrently; exits are applied sequentially because
+        closing mutates shared state.
+        """
+        import pandas as pd
+
         closed_ids: list[str] = []
+        now = datetime.now(timezone.utc)
 
         items = list(self._positions.items())
+        limits = []
+        for pid, pos in items:
+            since = self._last_checked.get(pid, pos.entry_time)
+            minutes = int((now - since).total_seconds() // 60) + 2
+            limits.append(max(2, min(1000, minutes)))
         frames = await asyncio.gather(
-            *(self._fetch_data(pos.symbol, "1m") for _, pos in items),
+            *(
+                self._fetch_data(pos.symbol, "1m", limit=lim)
+                for (_, pos), lim in zip(items, limits)
+            ),
             return_exceptions=True,
         )
 
@@ -647,45 +893,114 @@ class BotEngine:
                 current_price = float(df["close"].iloc[-1])
                 pos.update_pnl(current_price)
 
-                # Check hard SL / TP
-                should_exit = pos.is_stop_hit(current_price) or pos.is_tp_hit(
-                    current_price
-                )
+                since = self._last_checked.get(pid, pos.entry_time)
+                since_min = pd.Timestamp(since).floor("min")
+                if since_min.tzinfo is None:
+                    since_min = since_min.tz_localize("UTC")
+                window = df[df["timestamp"] >= since_min] if "timestamp" in df else df.tail(2)
+                self._last_checked[pid] = now
 
-                # Check strategy-specific exit
-                if not should_exit:
-                    strat = self._get_strategy_by_name(pos.strategy_name)
-                    if strat:
-                        df.attrs["symbol"] = pos.symbol
-                        should_exit = strat.should_exit(df, pos)
+                exit_info = self._touch_exit(pos, window)
 
-                if should_exit:
-                    await self._close_position(pos, current_price)
+                if exit_info is None and run_strategy_exits:
+                    exit_info = await self._strategy_exit(pos, now)
+
+                if exit_info is not None:
+                    reason, price = exit_info
+                    await self._close_position(pos, price, reason=reason)
                     closed_ids.append(pid)
-                else:
+                elif pos.strategy_name == "momentum":
                     # Update trailing stop for momentum positions
-                    if pos.strategy_name == "momentum":
-                        new_stop = self.momentum.calc_trailing_stop(df, pos)
-                        if new_stop != pos.stop_loss:
-                            pos.stop_loss = new_stop
-                            logger.debug(
-                                "[engine] Trailing stop updated for {} → {:.6f}",
-                                pos.symbol, new_stop,
-                            )
+                    new_stop = self.momentum.calc_trailing_stop(df, pos)
+                    if new_stop != pos.stop_loss:
+                        pos.stop_loss = new_stop
+                        logger.debug(
+                            "[engine] Trailing stop updated for {} → {:.6f}",
+                            pos.symbol, new_stop,
+                        )
 
             except Exception:
                 logger.exception("[engine] Error monitoring position {}", pid)
 
         for pid in closed_ids:
-            del self._positions[pid]
+            self._positions.pop(pid, None)
+            self._last_checked.pop(pid, None)
+            self._last_exit_eval.pop(pid, None)
+
+    async def _strategy_exit(
+        self, pos: Position, now: datetime
+    ) -> tuple[str, float] | None:
+        """Strategy-specific exit + time stop on the position's own timeframe."""
+        strat = self._get_strategy_by_name(pos.strategy_name)
+        if strat is None:
+            return None
+        tf = pos.timeframe or "15m"
+        # Only act once per newly CLOSED bar of the position's own timeframe
+        # (a 4h position is judged every 4h, exactly like the backtest).
+        tf_min = self._TF_MINUTES.get(tf, 15)
+        now_min = int(now.timestamp() // 60)
+        bar_close_min = now_min - (now_min % tf_min)
+        if self._last_exit_eval.get(pos.position_id) == bar_close_min:
+            return None
+        entry_min = int(pos.entry_time.timestamp() // 60)
+        if bar_close_min <= entry_min:
+            return None  # no bar has closed since entry yet
+
+        df = await self._fetch_data(pos.symbol, tf, limit=600 if tf_min >= 60 else 300)
+        if df is None or df.empty:
+            return None  # retried on the next tick
+        self._last_exit_eval[pos.position_id] = bar_close_min
+        df = self._closed_bars(df, tf)  # closed bars only, same as entries
+        close = float(df["close"].iloc[-1])
+
+        max_hold = strat.config.get("max_hold_bars")
+        if max_hold:
+            held_min = (now - pos.entry_time).total_seconds() / 60.0
+            if held_min >= max_hold * self._TF_MINUTES.get(tf, 15):
+                logger.info(
+                    "[engine] Time stop for {} after {} bars", pos.symbol, max_hold
+                )
+                return "time_stop", close
+
+        df.attrs["symbol"] = pos.symbol
+        df.attrs["timeframe"] = tf
+        if strat.should_exit(df, pos):
+            return "strategy_exit", close
+
+        # Trailing stop (e.g. chandelier on trend_breakout): only ever raised.
+        if hasattr(strat, "update_stop"):
+            new_stop = float(strat.update_stop(df, pos))
+            if pos.side == TradeAction.BUY and new_stop > pos.stop_loss:
+                await self._move_stop(pos, new_stop)
+        return None
+
+    async def _move_stop(self, pos: Position, new_stop: float) -> None:
+        """Raise a long's stop, persist it, and move the exchange stop (live)."""
+        old = pos.stop_loss
+        pos.stop_loss = new_stop
+        if not self.dry_run:
+            executor = self._get_executor(pos.symbol)
+            if executor is not None:
+                await self._cancel_protective_stop(pos, executor)
+                await self._place_protective_stop(pos, executor)
+        if self.storage is not None:
+            await self._persist_open_position(
+                pos, pos.entry_price * pos.quantity
+            )
+        logger.info(
+            "[engine] Trailing stop {} {:.6f} -> {:.6f}", pos.symbol, old, new_stop
+        )
 
     async def _close_position(
-        self, position: Position, current_price: float
+        self, position: Position, exit_price: float, reason: str = "exit"
     ) -> None:
-        """Close a position and record the result."""
-        pnl = position.unrealized_pnl
-        pnl_pct = position.pnl_pct(current_price)
+        """Close a position, book the net P&L and record the trade.
 
+        Net P&L = (exit fill − entry fill) × qty − entry fee − exit fee. In
+        paper mode the exit fill includes slippage and the result is credited
+        to the paper cash balance, so equity reflects realised results.
+        """
+        fill = exit_price
         if not self.dry_run:
             executor = self._get_executor(position.symbol)
             if executor:
@@ -694,25 +1009,45 @@ class BotEngine:
                 await self._cancel_protective_stop(position, executor)
                 close_side = "sell" if position.side == TradeAction.BUY else "buy"
                 try:
-                    await executor.place_market_order(
+                    result = await executor.place_market_order(
                         position.symbol, close_side, position.quantity
                     )
+                    if isinstance(result, dict):
+                        fill = float(
+                            result.get("average") or result.get("price") or exit_price
+                        )
                 except Exception:
                     logger.exception(
                         "[engine] Failed to close position for {}", position.symbol
                     )
+        else:
+            fill = self._exit_fill(position.side, exit_price)
+
+        if position.side == TradeAction.BUY:
+            gross = (fill - position.entry_price) * position.quantity
+        else:
+            gross = (position.entry_price - fill) * position.quantity
+        exit_fee = fill * position.quantity * self.fee_rate
+        pnl = gross - position.fees_paid - exit_fee
+        entry_value = position.entry_price * position.quantity
+        pnl_pct = (pnl / entry_value * 100.0) if entry_value else 0.0
+        position.unrealized_pnl = 0.0
+
+        if self.dry_run:
+            self._paper_cash += pnl
 
         self.risk_manager.close_position(position.position_id, pnl)
-        await self._persist_close(position, current_price, pnl)
+        self._last_close[position.symbol] = datetime.now(timezone.utc)
+        await self._persist_close(position, fill, pnl)
         logger.info(
-            "[engine] Position closed — {} PnL=${:.4f} ({:.2f}%)",
-            position.symbol, pnl, pnl_pct,
+            "[engine] Position closed ({}) — {} net PnL=${:.4f} ({:+.2f}%) fees=${:.4f}",
+            reason, position.symbol, pnl, pnl_pct, position.fees_paid + exit_fee,
         )
         close_action = "SELL" if position.side == TradeAction.BUY else "BUY"
         await self._notify_trade(
             action=f"CLOSE {close_action}",
             symbol=position.symbol,
-            price=current_price,
+            price=fill,
             quantity=position.quantity,
             pnl=pnl,
             strategy=position.strategy_name,
@@ -724,12 +1059,34 @@ class BotEngine:
             try:
                 df = await self._fetch_data(pos.symbol, "1m")
                 price = float(df["close"].iloc[-1]) if df is not None and not df.empty else pos.entry_price
-                await self._close_position(pos, price)
+                await self._close_position(pos, price, reason="emergency")
             except Exception:
                 logger.exception("[engine] Emergency close failed for {}", pos.symbol)
         self._positions.clear()
+        self._last_checked.clear()
+
 
     # -------------------------------------------------------- data fetching
+
+    @classmethod
+    def _closed_bars(cls, df: Any, timeframe: str) -> Any:
+        """Return *df* without a still-forming last candle.
+
+        Ticks run milliseconds after a bar boundary; if the exchange has not
+        published the new candle yet, the last row IS the bar that just
+        closed and must be kept. Drop it only when ``open + tf > now``.
+        """
+        import pandas as pd
+
+        if df is None or len(df) < 2 or "timestamp" not in df:
+            return df.iloc[:-1] if df is not None and len(df) > 1 else df
+        tf_min = cls._TF_MINUTES.get(timeframe, 15)
+        last_open = pd.Timestamp(df["timestamp"].iloc[-1])
+        if last_open.tzinfo is None:
+            last_open = last_open.tz_localize("UTC")
+        if last_open + pd.Timedelta(minutes=tf_min) > pd.Timestamp.now(tz="UTC"):
+            return df.iloc[:-1]
+        return df
 
     async def _get_http_session(self) -> Any:
         """Return a shared aiohttp session with verified TLS (lazy-created)."""
@@ -822,11 +1179,12 @@ class BotEngine:
     async def _get_balance(self) -> float:
         """Return the current total balance in USD.
         
-        In dry-run mode, returns simulated capital to avoid
-        circuit-breaker false alarms from $0 real balances.
+        In dry-run mode returns the paper cash balance: initial capital plus
+        realised net P&L (open positions are not counted; see _record_equity
+        for equity incl. unrealised P&L).
         """
         if self.dry_run:
-            return self.capital
+            return self._paper_cash
 
         try:
             if self._binance_exec:
@@ -927,6 +1285,7 @@ class BotEngine:
             "momentum": self.momentum,
             "ensemble": self.ensemble,
             "ml_15m": self.ml_strategy,
+            "trend_breakout": self.trend_breakout,
         }
         return mapping.get(name)
 
@@ -996,6 +1355,8 @@ class BotEngine:
                 strategy=position.strategy_name,
                 value_usd=value_usd,
                 stop_order_id=position.stop_order_id,
+                fees_paid=position.fees_paid,
+                timeframe=position.timeframe,
             )
         except Exception:
             logger.exception(
@@ -1018,6 +1379,7 @@ class BotEngine:
                 strategy=position.strategy_name,
                 pnl=pnl,
                 status="filled",
+                mode=self._mode,
             )
             await self.storage.delete_open_position(position.position_id)
         except Exception:
@@ -1025,14 +1387,27 @@ class BotEngine:
                 "[engine] Failed to persist close for {}", position.position_id
             )
 
+    def equity(self, balance: float) -> float:
+        """Account equity = cash + open positions.
+
+        Paper cash is never reduced when a position opens, so only the
+        (fee-net) unrealised P&L is added. In live mode the free USDT balance
+        already paid for the coins, so the positions' market value is added.
+        """
+        if self.dry_run:
+            return balance + sum(p.unrealized_pnl for p in self._positions.values())
+        return balance + sum(
+            p.entry_price * p.quantity + p.unrealized_pnl + p.fees_paid
+            for p in self._positions.values()
+        )
+
     async def _record_equity(self, balance: float) -> None:
         """Write an equity snapshot for honest paper/live performance tracking."""
         if self.storage is None:
             return
         try:
-            unrealised = sum(p.unrealized_pnl for p in self._positions.values())
             await self.storage.save_equity_snapshot(
-                equity=balance + unrealised,
+                equity=self.equity(balance),
                 balance=balance,
                 daily_pnl=self.risk_manager.get_daily_pnl(),
                 open_positions=len(self._positions),
@@ -1054,6 +1429,9 @@ class BotEngine:
         for r in rows:
             try:
                 side = TradeAction(r["side"])
+                entry_time = r["entry_time"]
+                if isinstance(entry_time, datetime) and entry_time.tzinfo is None:
+                    entry_time = entry_time.replace(tzinfo=timezone.utc)
                 pos = Position(
                     symbol=r["symbol"],
                     side=side,
@@ -1061,12 +1439,18 @@ class BotEngine:
                     quantity=r["quantity"],
                     stop_loss=r["stop_loss"],
                     take_profit=r["take_profit"],
-                    entry_time=r["entry_time"],
+                    entry_time=entry_time,
                     strategy_name=r["strategy"],
                     position_id=r["position_id"],
                     stop_order_id=r.get("stop_order_id"),
+                    fees_paid=r.get("fees_paid") or 0.0,
+                    timeframe=r.get("timeframe") or "15m",
                 )
                 self._positions[pos.position_id] = pos
+                # The persisted stop may have been trailed up since entry;
+                # replaying old 1m bars against it would "hit" stops that never
+                # existed at the time. Start intrabar checks from recovery.
+                self._last_checked[pos.position_id] = datetime.now(timezone.utc)
                 self.risk_manager.register_open_position(
                     symbol=pos.symbol,
                     value=r["value_usd"],
@@ -1092,6 +1476,7 @@ class BotEngine:
             return
 
         self._running = False
+        self._closed = True
         self._shutdown_event.set()
 
         logger.info("=== BotEngine shutting down ===")

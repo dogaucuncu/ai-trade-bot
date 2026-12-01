@@ -56,7 +56,7 @@ class WebSocketFeed:
     def __init__(self, *, testnet: bool = True) -> None:
         self._base_url = _BINANCE_WS_TESTNET if testnet else _BINANCE_WS_BASE
         self._subscriptions: list[str] = []
-        self._ws: Optional[websockets.WebSocketClientProtocol] = None
+        self._ws: Optional[websockets.ClientConnection] = None
         self._running: bool = False
         self._reconnect_delay: float = _INITIAL_RECONNECT_DELAY
         self._last_message_time: float = 0.0
@@ -141,7 +141,7 @@ class WebSocketFeed:
                 await self._connect_and_listen(url)
             except (
                 websockets.exceptions.ConnectionClosed,
-                websockets.exceptions.InvalidStatusCode,
+                websockets.exceptions.InvalidStatus,
                 OSError,
             ) as exc:
                 if not self._running:

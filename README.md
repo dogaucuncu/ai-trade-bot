@@ -1,5 +1,5 @@
 <p align="center">
- <img src="https://img.shields.io/badge/Python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python">
+ <img src="https://img.shields.io/badge/Python-3.12+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python">
  <img src="https://img.shields.io/badge/PyTorch-2.0+-EE4C2C?style=for-the-badge&logo=pytorch&logoColor=white" alt="PyTorch">
  <img src="https://img.shields.io/badge/FastAPI-0.110+-009688?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI">
  <img src="https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge" alt="License">
@@ -57,10 +57,10 @@
 - **Duygu Analizi & Haber Risk Kapısı** — Keyword-bazlı sentiment + Crypto Fear & Greed Index, ücretsiz/keyless haber kaynaklarıyla (RSS + Alpaca News) beslenir. Emir öncesi **muhafazakâr risk kapısı** olarak işler (kötü habere karşı işlem açmayı engeller). **Tamamen Claude/LLM'siz** — runtime'da token harcamaz. Varsayılan kapalı, opt-in (bkz. `.env`)
 
 ### Strateji Motoru (kanıt-temelli)
-- **VWAP Reversion** (15m) — Hacim-ağırlıklı ortalamaya dönüş. **Aktif** — `strategy_eval`'de tüm 5 coinde PF>1 (en güçlü in-sample edge). _OOS marjinal; paper'da forward-test şart._
-- **Mean Reversion** (15m) — Z-score ortalamaya dönüş. **Aktif** — kural-bazlı edge (AVAX/DOGE)
-- **ML Strategy** (15m) — LSTM tahminlerine dayalı; yalnızca eğitilmiş, uyumlu modeli olan coinlerde (ör. DOGE) çalışır
-- **Breakout** (1h) — Donchian kanal kopuşu. Uygulanmış ama **KAPALI** (PF<1 her coinde)
+- **Trend Breakout** (4h) — Donchian kopuşu + coin'in günlük trend filtresi + ATR iz süren stop, BTC rejim kapısıyla. **Tek aktif strateji (paper).** 2020–2026 walk-forward OOS PF 1.73 (208 işlem), seçimde kullanılmayan BTC/ETH'de PF 1.71 — bkz. [Dürüst Backtesting](#dürüst-backtesting--edge-durumu)
+- **VWAP Reversion / Mean Reversion** (15m) — **KAPALI**: 6+ yıllık, ücret+kayma dahil, long-only testte her yıl zarar (PF 0.66 / 0.64)
+- **ML Strategy** (15m) — **KAPALI**: diskteki modeller bayat, long-only hiç doğrulanmadı
+- **Breakout** (1h, hacim onaylı eski sürüm) — **KAPALI** (PF<1)
 - **Scalping & Momentum** — Uygulanmış ama **varsayılan olarak KAPALI** (dürüst backtestlerde komisyon sonrası para kaybediyorlardı — bkz. [Dürüst Backtesting](#dürüst-backtesting--edge-durumu))
 - **Ensemble** — Ağırlıklı oylama altyapısı (opsiyonel)
 - **Parametre Optimizasyonu** — `backtest/optimize.py` ile in-sample/out-of-sample bölmeli grid-search + overfit uyarısı
@@ -118,9 +118,10 @@
 │        │   │   Breaker    │   │ Alpaca       │
 └───┬────┘   └──────────────┘   └──────────────┘
     │
-    ├── VWAP Reversion (15m)      [aktif]
-    ├── Mean Reversion (15m)      [aktif]
-    ├── ML Strategy (15m, LSTM)   [model varsa]
+    ├── Trend Breakout (4h)       [aktif, rejim kapılı]
+    ├── VWAP Reversion (15m)      [kapali]
+    ├── Mean Reversion (15m)      [kapali]
+    ├── ML Strategy (15m, LSTM)   [kapali]
     ├── Breakout (1h)             [kapali]
     ├── Scalping (1m)             [kapali]
     └── Momentum (1h)             [kapali]
@@ -139,7 +140,7 @@
 AI-Trade-Bot/
 │
 ├── main.py                     # Ana giriş noktası (CLI) — paper/live engine + dashboard
-├── run_bot.py                  # Bot başlatma scripti
+├── run_bot.py                  # Geriye uyumluluk: main.py'ye yönlendirir (tek giriş noktası)
 ├── train_model.py              # ML model eğitim scripti (coin başına, 15m, küçük model)
 ├── paper_report.py             # Paper/live performans raporu (DB'den, dürüst metrikler)
 ├── run_backtest.py             # (eski) tekli strateji backtest scripti
@@ -169,9 +170,10 @@ AI-Trade-Bot/
 │   │
 │   ├── strategy/               # Trading stratejileri
 │   │   ├── base.py             # Abstract base class + Signal/Position
-│   │   ├── vwap_reversion.py   # VWAP ortalamaya dönüş (15m) — AKTİF
-│   │   ├── mean_reversion.py   # Z-score ortalamaya dönüş (15m) — AKTİF
-│   │   ├── ml_strategy.py      # LSTM bazlı ML stratejisi (15m) — model varsa AKTİF
+│   │   ├── trend_breakout.py   # Donchian + coin trendi + ATR iz süren stop (4h) — AKTİF
+│   │   ├── vwap_reversion.py   # VWAP ortalamaya dönüş (15m) — KAPALI (kaybettiriyor)
+│   │   ├── mean_reversion.py   # Z-score ortalamaya dönüş (15m) — KAPALI (kaybettiriyor)
+│   │   ├── ml_strategy.py      # LSTM bazlı ML stratejisi (15m) — KAPALI (doğrulanmadı)
 │   │   ├── breakout.py         # Donchian kopuş (1h) — varsayılan KAPALI (edge yok)
 │   │   ├── scalping.py         # Scalping (1m) — varsayılan KAPALI (kârsız)
 │   │   ├── momentum.py         # Trend takip (1h) — varsayılan KAPALI (kârsız)
@@ -233,7 +235,7 @@ AI-Trade-Bot/
 
 | Araç | Versiyon | Zorunlu mu? | İndirme |
 |------|---------|:-----------:|--------|
-| **Python** | 3.11+ | Evet | [python.org](https://www.python.org/downloads/) |
+| **Python** | 3.12+ (önerilen 3.13) | Evet | [python.org](https://www.python.org/downloads/) |
 | **pip** | Son sürüm | Evet | Python ile birlikte gelir |
 | **Git** | 2.40+ | Evet | [git-scm.com](https://git-scm.com/download/win) |
 | **Redis** | 7.0+ | Opsiyonel | [redis.io](https://redis.io/downloads/) |
@@ -476,20 +478,17 @@ http://127.0.0.1:8000
 > Stratejiler **dürüst out-of-sample backtestten geçirildi** ve canlı motorda yalnızca
 > edge gösterenler aktif. Sonuçlar için [Dürüst Backtesting](#dürüst-backtesting--edge-durumu).
 
-### VWAP Reversion (15m) — AKTİF
-- **Sinyal:** Fiyatın rolling VWAP'tan sapması band'ı (varsayılan %1.5) aşınca ortalamaya dönüş alış/satış + hacim onayı; VWAP'a dönünce erken çıkış
-- **SL/TP:** %1.5 stop / %1.5 hedef
-- **Durum:** `strategy_eval`'de **5/5 coinde PF>1** (DOGE 1.78, SOL 1.56, AVAX 1.27, XRP 1.23, ADA 1.03) — pakedeki en güçlü in-sample edge. **Dürüstlük notu:** 70/30 IS/OOS bölmesinde OOS edge'i marjinal (SOL ~0.95, AVAX ~0.87); `mean_reversion` ile aynı çıtada olduğu için **paper forward-test** amacıyla aktif. Kripto + hisselerde çalışır.
+### Trend Breakout (4h) — AKTİF (paper)
+- **Giriş:** Kapanmış 4h mum, önceki 55 mumun en yükseğinin üstünde kapanır **ve** coin'in bir önceki günlük kapanışı 50 günlük ortalamasının üstündedir. BTC'nin son günlük kapanışı 200 günlük ortalamasının altındaysa rejim kapısı (`REGIME_GATE=enforce`) yeni alımı engeller.
+- **Çıkış:** Başlangıç stopu 3×ATR, her 4h mumda 3,5×ATR iz süren stop (yalnız yukarı), kapanış 20 mumun en düşüğünün altına inerse çıkış. Sabit kâr hedefi yok.
+- **Evren ve boyut:** BTC, ETH, SOL, AVAX, XRP, ADA, DOGE; coin başına en fazla 1 pozisyon, toplam maruziyet %30 (7 × ~%4,3). 7 coinli portföy walk-forward OOS PF 1.75, en derin düşüş %8.5, yılda ~59 işlem.
+- **Durum:** Walk-forward OOS PF 1.73, 2023–2026 her yıl pozitif; 96 parametre kombinasyonunun %100'ünde PF>1; BTC/ETH (seçimde kullanılmadı) PF 1.71. `residual-edge-analyzer`: BTC ile düşük ilişki (R² 0.10) ama alfa henüz istatistiksel olarak anlamlı değil → kanıt paper ileri testinde aranıyor. Ayı rejiminde nakitte bekler; yılda ~40 işlem beklenir.
 
-### Mean Reversion (15m) — AKTİF
-- **Sinyal:** Close fiyatının EMA(21)'e göre Z-score'u < −2 (alış) / > +2 (satış) + hacim onayı
-- **SL/TP:** %1.5 stop / %1.5 hedef
-- **Durum:** Kural-bazlı edge (AVAX PF 1.14, DOGE PF 1.11). Kripto + hisselerde çalışır.
+### VWAP Reversion / Mean Reversion (15m) — KAPALI
+- 2020–2026, long-only, %0.1 ücret + %0.05 kayma: VWAP PF 0.66, Mean Reversion PF 0.64; **7 yılın hiçbirinde kârlı değil**. Trend/rejim filtreli, ATR stoplu 108 varyantın hiçbiri PF>1 değil. Eski "PF>1" ölçümleri kısa pencere + açığa satış + kaymasız hesaptan geliyordu.
 
-### ML Strategy (15m) — model varsa AKTİF
-- **Sinyal:** LSTM yön tahmini (UP/DOWN), güven > %40
-- **SL/TP:** %1.5 stop / %3 hedef
-- **Durum:** Yalnızca eğitilmiş + uyumlu modeli olan coinde çalışır (backtestte sadece DOGE edge gösterdi). Kripto-only.
+### ML Strategy (15m) — KAPALI
+- Diskteki modeller güncel özellik setiyle uyumsuz (bayat) ve long-only/ücretli testte hiç doğrulanmadı.
 
 ### Breakout (1h) — varsayılan KAPALI
 - Donchian kanal kopuşu + hacim onayı, ATR-tabanlı stop. **Tüm coinlerde PF<1 (0.73–0.91)** → edge yok.
@@ -501,7 +500,7 @@ http://127.0.0.1:8000
 - MACD + EMA crossover. **Tüm coinlerde PF 0.45–0.88** → komisyon sonrası kaybediyor.
 
 > Stratejileri `src/bot/engine.py` içindeki `enabled_strategies` ile aç/kapat.
-> Yeni bir stratejinin parametrelerini taramak için: `python -m backtest.optimize --strategy <ad> --symbol <coin> --tf <tf>`
+> Yeni bir stratejiyi açmadan önce: `python -m backtest.fetch_history` → `python -m backtest.edge_lab` → `python -m backtest.validate_trend` (çok yıllı, ücretli, walk-forward, portföy sınırlı).
 
 ---
 
@@ -625,7 +624,19 @@ python -m backtest.robustness --symbol DOGE/USDT --tf 15m
 - Timeframe-bilinçli Sharpe/Sortino, max drawdown, profit factor (`backtest/metrics.py`)
 - JSON sonuç dosyaları (`backtest/results/`)
 
-### Ölçülen Edge Durumu (dürüst)
+### Ölçülen Edge Durumu (dürüst) — güncel: 2026-12-01
+
+Araçlar: `backtest/edge_lab.py` (sinyal kapanmış mumda, giriş sonraki mumun açılışında, mum içi stop önce, %0.1 ücret + %0.05 kayma, long-only) ve `backtest/validate_trend.py` (walk-forward, evren dışı coin, portföy sınırı, `residual-edge-analyzer` girdisi). Veri: Binance 15m, 2020-01 → 2026-11.
+
+| Strateji | İşlem | PF (1× maliyet) | PF (2× maliyet) | Pozitif yıl |
+|---|---|---|---|---|
+| mean_reversion (15m, eski kurallar) | 12 712 | 0.64 | 0.41 | 0/7 |
+| vwap_reversion (15m, eski kurallar) | 20 390 | 0.66 | 0.41 | 0/7 |
+| mean reversion v2 (108 varyant) | — | hiçbiri > 1 | — | — |
+| **trend_breakout 4h — walk-forward OOS** | 208 | **1.73** | — | 4/4 |
+| trend_breakout 4h — BTC+ETH (evren dışı) | 144 | 1.71 | — | 5/6 |
+
+> Aşağıdaki tablolar 2026-06 ölçümleridir; kısa pencere ve açığa satış içerdikleri için **geçersiz** sayılır, tarihçe olarak duruyor.
 
 **ML (15m, out-of-sample, komisyon dahil):** 5 coinden yalnızca DOGE pozitif edge gösterdi.
 
@@ -645,8 +656,9 @@ python -m backtest.robustness --symbol DOGE/USDT --tf 15m
 | scalping | hepsinde 0.2–0.4 (kârsız) |
 | momentum | hepsinde 0.45–0.88 (kârsız) |
 
-> **Dürüst sonuç:** Henüz hiçbiri kanıtlanmış bir "para makinesi" değil. En güçlü sinyaller
-> mean-reversion @ AVAX/SOL ve DOGE-ML. Büyük "excess vs hold" sayıları çoğunlukla
+> **Dürüst sonuç (2026-12):** Garantili kâr yok. Ölçülebilir kenarı olan tek sistem 4h trend
+> kırılımı; yavaş ve rejime bağlı. (2026-06 notu: "en güçlü sinyaller mean-reversion @ AVAX/SOL
+> ve DOGE-ML" idi — uzun veride çürüdü.) Büyük "excess vs hold" sayıları çoğunlukla
 > stratejinin düşen piyasada **flat kalmasından** kaynaklanır (beceri değil). Gerçek kanıt =
 > uzun süreli paper ileri-test. Test dönemi tek rejimdi (düşüş); farklı rejimde sonuçlar değişebilir.
 

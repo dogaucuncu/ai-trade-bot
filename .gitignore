@@ -141,3 +141,13 @@ graphify-out/
 
 # ── Claude Code ───────────────────────────────────────────────────────
 .claude/settings.local.json
+
+# Yerel yapay zekâ asistanı dosyaları (yayımlanmaz)
+CLAUDE.md
+.claude/
+
+# Research data and generated reports (large / regenerable)
+data/klines/
+backtest/results/*.csv
+backtest/results/*.md
+venv-*/
