@@ -2,14 +2,17 @@
 # AI Trade Bot — Python Dependencies
 # ============================================================
 # Install:  pip install -r requirements.txt
-# Versions are PINNED to the set verified on 2026-12-01 (Python 3.13):
-# 32 offline tests pass, all modules import, the research lab reproduces
-# the same numbers, and a live-data paper smoke run works.
+# Versions are PINNED. Set first verified on 2026-12-01 (Python 3.13): offline
+# tests, module imports, research-lab numbers and a live-data paper smoke run.
+# Refreshed 2026-12-18 (ccxt, sqlalchemy, torch, scikit-learn, fastapi,
+# uvicorn): 44 offline tests pass, all modules import, the LSTM trains/saves/
+# reloads, the dashboard API answers, and pip-audit finds no known
+# vulnerabilities; the research lab and live smoke run were not re-run.
 # Bump deliberately (test after) rather than floating with >=.
 # ============================================================
 
 # --- Exchange Connectivity ---
-ccxt==4.5.95                  # Unified crypto-exchange API (Binance, etc.)
+ccxt==4.5.98                  # Unified crypto-exchange API (Binance, etc.)
 alpaca-py==0.45.0             # Alpaca Markets SDK for US equities (stocks off by default)
 
 # --- Data & Analysis ---
@@ -25,16 +28,16 @@ truststore==0.10.5            # Use OS cert store for TLS (intercepted networks)
 # --- Persistence ---
 # SQLAlchemy 2.1 no longer installs greenlet by default; the async engine
 # needs the [asyncio] extra or every DB call fails at import time.
-sqlalchemy[asyncio]==2.1.9    # ORM / SQL toolkit (async support)
+sqlalchemy[asyncio]==2.1.10   # ORM / SQL toolkit (async support)
 aiosqlite==0.22.1             # Async SQLite driver for SQLAlchemy
 
 # --- Machine Learning (ML strategy currently disabled) ---
-torch==2.15.0                 # PyTorch deep-learning framework
-scikit-learn==1.9.1           # MinMaxScaler, classification metrics
+torch==2.16.0                 # PyTorch deep-learning framework
+scikit-learn==1.10.0          # MinMaxScaler, classification metrics
 
 # --- Web / API ---
-fastapi==0.165.0              # Async web framework (dashboard API)
-uvicorn==0.55.0               # ASGI server for FastAPI
+fastapi==0.168.3              # Async web framework (dashboard API)
+uvicorn==0.58.0               # ASGI server for FastAPI
 jinja2==3.1.6                 # HTML templating (dashboard page)
 
 # --- Notifications ---
