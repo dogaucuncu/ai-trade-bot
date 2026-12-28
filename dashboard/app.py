@@ -87,7 +87,9 @@ def require_token(
     x_dashboard_token: str | None = Header(default=None),
 ) -> None:
     """Reject state-changing calls that lack the correct dashboard token."""
-    if not secrets.compare_digest(x_dashboard_token or "", DASHBOARD_TOKEN):
+    # Compared as bytes: compare_digest raises TypeError (-> 500) on a non-ASCII str.
+    given = (x_dashboard_token or "").encode()
+    if not secrets.compare_digest(given, DASHBOARD_TOKEN.encode()):
         raise HTTPException(
             status_code=403, detail="Invalid or missing dashboard token"
         )
