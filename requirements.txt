@@ -52,3 +52,4 @@ loguru==0.8.0                 # Modern structured logging
 # --- Testing ---
 pytest==9.2.0                 # Test runner
 pytest-asyncio==1.5.0         # Async test support for pytest
+httpx2==2.18.4                # HTTP client behind fastapi.testclient (dashboard tests)
