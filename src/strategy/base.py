@@ -159,6 +159,11 @@ class Position:
     # Timeframe of the strategy that opened the position (exits are evaluated
     # on this timeframe, not on the 1m monitoring feed).
     timeframe: str = "15m"
+    # Live mode: why the engine wants out, kept while the exchange has not
+    # confirmed the sale; retried every tick, whatever the price does next.
+    pending_exit: str | None = None
+    # Live mode: client id of a closing order the exchange never answered for.
+    pending_close_id: str | None = None
 
     # -- helpers -------------------------------------------------------------
 

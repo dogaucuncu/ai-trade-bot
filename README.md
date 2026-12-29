@@ -223,6 +223,7 @@ AI-Trade-Bot/
 ├── smoke_live.py               # Canlı veriyle bağlantı + strateji kontrolü (emir yok)
 ├── test_trend_breakout.py      # Strateji = laboratuvar eşlik testi (ağsız)
 ├── test_paper_accounting.py    # Paper muhasebe, rejim kapısı, motor testleri (ağsız)
+├── test_live_orders.py         # Canlı emir güvenliği: çift emir, başarısız kapanış (ağsız)
 └── test_enhancements.py        # Haber/duygu kapısı ve eski strateji testleri (ağsız)
 ```
 
@@ -410,6 +411,16 @@ python main.py --mode live
 > bağlanacaksa, `config/.env` içinde `CONFIRM_LIVE_TRADING=true` ayarlı olmadıkça
 > bot başlamayı reddeder. Bu, kazara canlıya geçişe karşı bilinçli bir güvenlik
 > kilididir. Paper modda veya testnet'te bu ayara gerek yoktur.
+
+Canlı modda emir güvenliği (`test_live_orders.py` denetler):
+
+- **Çift emir gitmez:** Borsadan yanıt gelmezse emir yeniden gönderilmez, önce kendi
+  kimliğiyle sorulur; ancak borsa "yok" derse tekrar gönderilir.
+- **Kapanmayan pozisyon kapandı sayılmaz:** Satış onaylanmazsa pozisyon açık kalır,
+  stop geri konur, bir kez bildirim gider ve bot her dakika yeniden dener.
+- **Borsadaki stop zaten tetiklendiyse** ikinci satış yapılmaz.
+- Bot bir emrin akıbetini öğrenemezse bunu bildirir; o durumda borsa hesabını elle
+  kontrol edin.
 
 ### Paper Performansını Görme
 

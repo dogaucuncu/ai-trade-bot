@@ -86,6 +86,35 @@ class Order:
         )
 
 
+class OrderStateUnknown(RuntimeError):
+    """The exchange never confirmed whether it accepted the order.
+
+    Raised instead of re-sending blindly (that is how one signal becomes two
+    real orders). ``client_order_id`` lets the caller look the order up later.
+    """
+
+    def __init__(self, message: str, client_order_id: str) -> None:
+        super().__init__(message)
+        self.client_order_id = client_order_id
+
+
+def net_filled_quantity(result: dict[str, Any], symbol: str) -> float | None:
+    """Units actually received/sold: filled amount minus fees taken in the coin.
+
+    Binance takes the buy fee from the bought coin (unless BNB pays it), so
+    after buying 10 SOL the account holds 9.99. Tracking 10 would make every
+    later stop and sell fail with "insufficient balance".
+    Returns ``None`` when the exchange did not report a fill.
+    """
+    filled = float(result.get("filled") or 0.0)
+    if filled <= 0:
+        return None
+    base = symbol.split("/")[0]
+    fees = result.get("fees") or ([result["fee"]] if result.get("fee") else [])
+    in_base = sum(float(f.get("cost") or 0.0) for f in fees if f.get("currency") == base)
+    return filled - in_base
+
+
 # ---------------------------------------------------------------------------
 # Executor protocol — Binance / Alpaca executors must implement this
 # ---------------------------------------------------------------------------
@@ -107,6 +136,13 @@ class ExecutorProtocol(Protocol):
     ) -> dict[str, Any]: ...
 
     async def cancel_order(self, order_id: str, symbol: str) -> dict[str, Any]: ...
+
+    async def get_order(
+        self,
+        symbol: str,
+        order_id: str | None = None,
+        client_order_id: str | None = None,
+    ) -> dict[str, Any] | None: ...
 
 
 # ---------------------------------------------------------------------------
@@ -227,8 +263,12 @@ class OrderManager:
 
             order.exchange_order_id = result.get("id") or result.get("order_id")
             order.status = OrderStatus.SUBMITTED
-            order.filled_price = result.get("price")
-            order.filled_quantity = result.get("filled")
+            order.filled_price = result.get("average") or result.get("price")
+            order.filled_quantity = (
+                net_filled_quantity(result, signal.symbol)
+                if signal.action == TradeAction.BUY
+                else result.get("filled")
+            )
 
             if result.get("status") in ("closed", "filled", "FILLED"):
                 order.status = OrderStatus.FILLED
@@ -242,6 +282,8 @@ class OrderManager:
         except Exception as exc:
             order.status = OrderStatus.FAILED
             order.metadata["error"] = str(exc)
+            if isinstance(exc, OrderStateUnknown):
+                order.metadata["unknown_client_order_id"] = exc.client_order_id
             logger.error("[orders] Order FAILED — {} — {}", signal.symbol, exc)
 
         self._orders[order.order_id] = order

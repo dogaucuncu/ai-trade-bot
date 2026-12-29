@@ -33,7 +33,7 @@ from typing import Any
 
 from loguru import logger
 
-from src.execution.order_manager import OrderManager, OrderType
+from src.execution.order_manager import OrderManager, OrderStateUnknown, OrderType
 from src.net import verified_ssl_context
 from src.risk.circuit_breaker import CircuitBreaker
 from src.risk.manager import RiskManager
@@ -604,8 +604,8 @@ class BotEngine:
                     "[engine] {} SELL signal closes long {}",
                     signal.strategy_name, signal.symbol,
                 )
-                await self._close_position(existing, price, reason="signal_exit")
-                self._positions.pop(existing.position_id, None)
+                if await self._close_position(existing, price, reason="signal_exit"):
+                    self._positions.pop(existing.position_id, None)
             else:
                 logger.debug(
                     "[engine] SELL {} ignored — spot account cannot open shorts",
@@ -733,11 +733,14 @@ class BotEngine:
 
         if order and order.status.value in ("SUBMITTED", "FILLED"):
             entry = order.filled_price or order.price or price
+            # What the account really holds (after lot rounding and a fee taken
+            # in the coin); stops and the closing sale must not exceed it.
+            quantity = order.filled_quantity or order.quantity
             pos = Position(
                 symbol=signal.symbol,
                 side=signal.action,
                 entry_price=entry,
-                quantity=order.quantity,
+                quantity=quantity,
                 stop_loss=signal.stop_loss_price,
                 take_profit=signal.take_profit_price,
                 entry_time=datetime.now(timezone.utc),
@@ -770,6 +773,12 @@ class BotEngine:
                 pnl=0.0,
                 strategy=signal.strategy_name,
             )
+        elif order and order.metadata.get("unknown_client_order_id"):
+            await self._alert(
+                f"{signal.symbol}: borsa giriş emrini doğrulamadı "
+                f"({order.metadata['unknown_client_order_id']}). Emir gerçekleşmiş "
+                f"olabilir ama bot bu pozisyonu takip ETMİYOR; borsa hesabını kontrol edin."
+            )
 
     async def _place_protective_stop(self, position: Position, executor: Any) -> None:
         """Rest a stop-loss order on the exchange for *position* (live only).
@@ -788,30 +797,73 @@ class BotEngine:
                 "[engine] Protective stop placed for {} @ {:.6f} — id={}",
                 position.symbol, position.stop_loss, position.stop_order_id,
             )
+        except OrderStateUnknown as exc:
+            await self._alert(
+                f"{position.symbol}: borsa stop emrini doğrulamadı "
+                f"({exc.client_order_id}). Borsada bekleyen bir stop kalmış olabilir; "
+                f"açık emirleri kontrol edin."
+            )
         except Exception:
             logger.exception(
                 "[engine] Failed to place protective stop for {} — relying on "
                 "in-process monitor", position.symbol,
             )
 
-    async def _cancel_protective_stop(self, position: Position, executor: Any) -> None:
-        """Cancel the resting exchange stop-loss for *position*, if any."""
+    # Order states as reported by CCXT (Binance) and Alpaca.
+    _FILLED_STATES = frozenset({"closed", "filled"})
+    _DEAD_STATES = frozenset(
+        {"canceled", "cancelled", "expired", "rejected", "done_for_day", "replaced"}
+    )
+
+    @staticmethod
+    def _fill_price(order: dict[str, Any], fallback: float) -> float:
+        return float(order.get("average") or order.get("price") or fallback)
+
+    async def _cancel_protective_stop(
+        self, position: Position, executor: Any
+    ) -> dict[str, Any] | None:
+        """Cancel the resting exchange stop-loss for *position*, if any.
+
+        Returns the stop order when it has ALREADY filled: the exchange closed
+        the position, so selling again would sell coins that are not part of
+        it. Raises when the stop could not be cancelled and may still be live.
+        """
         if not position.stop_order_id:
-            return
+            return None
         try:
             await executor.cancel_order(position.stop_order_id, position.symbol)
-            logger.debug(
-                "[engine] Cancelled protective stop {} for {}",
-                position.stop_order_id, position.symbol,
+        except Exception as exc:
+            order = await executor.get_order(
+                position.symbol, order_id=position.stop_order_id
             )
+            state = str(order.get("status") or "").lower() if order else "canceled"
+            if state in self._FILLED_STATES:
+                logger.info(
+                    "[engine] Protective stop {} for {} had already filled",
+                    position.stop_order_id, position.symbol,
+                )
+                return order
+            if state not in self._DEAD_STATES:
+                raise RuntimeError(
+                    f"stop {position.stop_order_id} could not be cancelled ({state})"
+                ) from exc
+        logger.debug(
+            "[engine] Cancelled protective stop {} for {}",
+            position.stop_order_id, position.symbol,
+        )
+        position.stop_order_id = None
+        return None
+
+    async def _alert(self, reason: str) -> None:
+        """Tell the owner about something only they can check. Never raises."""
+        reason = " ".join(reason.split())  # one line: it becomes a mail subject
+        logger.critical("[engine] {}", reason)
+        if self.notifier is None:
+            return
+        try:
+            await self.notifier.send_emergency_alert(reason)
         except Exception:
-            # Already filled/cancelled is fine — log and continue to close.
-            logger.warning(
-                "[engine] Could not cancel protective stop {} for {} "
-                "(may already be filled)", position.stop_order_id, position.symbol,
-            )
-        finally:
-            position.stop_order_id = None
+            logger.exception("[engine] Alert failed")
 
     # ------------------------------------------------- position monitoring
 
@@ -897,13 +949,18 @@ class BotEngine:
 
                 exit_info = self._touch_exit(pos, window)
 
+                if pos.pending_exit is not None:
+                    # An earlier sale was not confirmed: still want out, even
+                    # if the price has moved back since.
+                    exit_info = (pos.pending_exit, current_price)
+
                 if exit_info is None and run_strategy_exits:
                     exit_info = await self._strategy_exit(pos, now)
 
                 if exit_info is not None:
                     reason, price = exit_info
-                    await self._close_position(pos, price, reason=reason)
-                    closed_ids.append(pid)
+                    if await self._close_position(pos, price, reason=reason):
+                        closed_ids.append(pid)
                 elif pos.strategy_name == "momentum":
                     # Update trailing stop for momentum positions
                     new_stop = self.momentum.calc_trailing_stop(df, pos)
@@ -966,18 +1023,31 @@ class BotEngine:
         if hasattr(strat, "update_stop"):
             new_stop = float(strat.update_stop(df, pos))
             if pos.side == TradeAction.BUY and new_stop > pos.stop_loss:
-                await self._move_stop(pos, new_stop)
+                if await self._move_stop(pos, new_stop):
+                    return "stop_loss", pos.stop_loss
         return None
 
-    async def _move_stop(self, pos: Position, new_stop: float) -> None:
-        """Raise a long's stop, persist it, and move the exchange stop (live)."""
+    async def _move_stop(self, pos: Position, new_stop: float) -> bool:
+        """Raise a long's stop, persist it, and move the exchange stop (live).
+
+        Returns ``True`` if the old exchange stop turns out to have filled.
+        """
         old = pos.stop_loss
-        pos.stop_loss = new_stop
         if not self.dry_run:
             executor = self._get_executor(pos.symbol)
             if executor is not None:
-                await self._cancel_protective_stop(pos, executor)
-                await self._place_protective_stop(pos, executor)
+                try:
+                    if await self._cancel_protective_stop(pos, executor) is not None:
+                        return True
+                    pos.stop_loss = new_stop
+                    await self._place_protective_stop(pos, executor)
+                except Exception:
+                    # The old, lower stop still rests on the exchange; the
+                    # in-process monitor uses the new one from now on.
+                    logger.exception(
+                        "[engine] Could not move the exchange stop for {}", pos.symbol
+                    )
+        pos.stop_loss = new_stop
         if self.storage is not None:
             await self._persist_open_position(
                 pos, pos.entry_price * pos.quantity
@@ -985,36 +1055,82 @@ class BotEngine:
         logger.info(
             "[engine] Trailing stop {} {:.6f} -> {:.6f}", pos.symbol, old, new_stop
         )
+        return False
+
+    async def _exit_on_exchange(
+        self, position: Position, executor: Any, exit_price: float
+    ) -> float:
+        """Get out of *position* on the exchange and return the fill price.
+
+        Raises when the exchange has not confirmed that the position is gone.
+        """
+        if position.pending_close_id:
+            # A previous sale got no answer. Ask before selling again.
+            order = await executor.get_order(
+                position.symbol, client_order_id=position.pending_close_id
+            )
+            state = str(order.get("status") or "").lower() if order else "canceled"
+            if state in self._FILLED_STATES:
+                return self._fill_price(order, exit_price)
+            if state not in self._DEAD_STATES:
+                raise RuntimeError(f"closing order still {state}")
+            position.pending_close_id = None
+
+        # Cancel the resting exchange stop first so it can't fire after we've
+        # already market-closed (which would open an opposite position).
+        stopped = await self._cancel_protective_stop(position, executor)
+        if stopped is not None:
+            return self._fill_price(stopped, position.stop_loss)
+
+        close_side = "sell" if position.side == TradeAction.BUY else "buy"
+        try:
+            result = await executor.place_market_order(
+                position.symbol, close_side, position.quantity
+            )
+        except OrderStateUnknown as exc:
+            position.pending_close_id = exc.client_order_id
+            raise
+        return self._fill_price(result, exit_price)
 
     async def _close_position(
         self, position: Position, exit_price: float, reason: str = "exit"
-    ) -> None:
+    ) -> bool:
         """Close a position, book the net P&L and record the trade.
 
         Net P&L = (exit fill − entry fill) × qty − entry fee − exit fee. In
         paper mode the exit fill includes slippage and the result is credited
         to the paper cash balance, so equity reflects realised results.
+
+        Returns ``False`` when the exchange did not confirm the sale. Nothing is
+        booked then: the position stays open, its stop is put back, the owner is
+        told once, and the monitor tries again on every tick.
         """
         fill = exit_price
         if not self.dry_run:
             executor = self._get_executor(position.symbol)
-            if executor:
-                # Cancel the resting exchange stop first so it can't fire after
-                # we've already market-closed (which would open an opposite pos).
-                await self._cancel_protective_stop(position, executor)
-                close_side = "sell" if position.side == TradeAction.BUY else "buy"
-                try:
-                    result = await executor.place_market_order(
-                        position.symbol, close_side, position.quantity
+            try:
+                if executor is None:
+                    raise RuntimeError("no exchange connection")
+                fill = await self._exit_on_exchange(position, executor, exit_price)
+            except Exception as exc:
+                logger.exception(
+                    "[engine] Failed to close position for {}", position.symbol
+                )
+                first_failure = position.pending_exit is None
+                position.pending_exit = reason
+                if (
+                    executor is not None
+                    and position.stop_order_id is None
+                    and position.pending_close_id is None
+                ):
+                    await self._place_protective_stop(position, executor)
+                if first_failure:
+                    await self._alert(
+                        f"{position.symbol}: pozisyon KAPATILAMADI ({reason}): {exc}. "
+                        f"Pozisyon açık; bot her dakika yeniden deneyecek. "
+                        f"Düzelmezse borsa hesabından elle kapatın."
                     )
-                    if isinstance(result, dict):
-                        fill = float(
-                            result.get("average") or result.get("price") or exit_price
-                        )
-                except Exception:
-                    logger.exception(
-                        "[engine] Failed to close position for {}", position.symbol
-                    )
+                return False
         else:
             fill = self._exit_fill(position.side, exit_price)
 
@@ -1047,18 +1163,22 @@ class BotEngine:
             pnl=pnl,
             strategy=position.strategy_name,
         )
+        return True
 
     async def _close_all_positions(self) -> None:
-        """Emergency: close every open position immediately."""
+        """Emergency: close every open position immediately.
+
+        A position the exchange did not confirm as closed stays tracked.
+        """
         for pid, pos in list(self._positions.items()):
             try:
                 df = await self._fetch_data(pos.symbol, "1m")
                 price = float(df["close"].iloc[-1]) if df is not None and not df.empty else pos.entry_price
-                await self._close_position(pos, price, reason="emergency")
+                if await self._close_position(pos, price, reason="emergency"):
+                    self._positions.pop(pid, None)
+                    self._last_checked.pop(pid, None)
             except Exception:
                 logger.exception("[engine] Emergency close failed for {}", pos.symbol)
-        self._positions.clear()
-        self._last_checked.clear()
 
 
     # -------------------------------------------------------- data fetching

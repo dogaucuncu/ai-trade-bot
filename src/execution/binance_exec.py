@@ -8,7 +8,8 @@ Features:
 
 * Spot trading support
 * Binance-specific lot-size and min-notional filters
-* Retry logic for transient HTTP errors
+* Retry logic for transient HTTP errors; an order whose reply was lost is
+  looked up by its client order id before it is ever sent again
 * Balance and open-order queries
 
 Usage
@@ -22,15 +23,24 @@ from __future__ import annotations
 
 import asyncio
 import os
+import uuid
 from typing import Any
 
 from loguru import logger
+
+from src.execution.order_manager import OrderStateUnknown
 
 try:
     import ccxt.async_support as ccxt  # type: ignore[import-untyped]
 except ImportError:
     ccxt = None  # type: ignore[assignment]
     logger.warning("ccxt not installed — BinanceExecutor will not work")
+
+
+# Binance drops a signed request that reaches it later than this. Waiting longer
+# before asking "did you get it?" makes a "no" final: it can no longer arrive.
+_RECV_WINDOW_MS = 5000
+_LOOKUP_DELAY_S = 6.0
 
 
 class BinanceExecutor:
@@ -152,10 +162,7 @@ class BinanceExecutor:
         quantity = self._adjust_quantity(symbol, quantity)
         self._check_min_notional(symbol, quantity)
 
-        result = await self._retry(
-            self._exchange.create_order,  # type: ignore[union-attr]
-            symbol, "market", side, quantity,
-        )
+        result = await self._submit_order(symbol, "market", side, quantity)
         logger.info(
             "[binance] Market {} {} {:.8f} — id={}",
             side.upper(), symbol, quantity, result.get("id"),
@@ -174,10 +181,7 @@ class BinanceExecutor:
         price = self._adjust_price(symbol, price)
         self._check_min_notional(symbol, quantity, price)
 
-        result = await self._retry(
-            self._exchange.create_order,  # type: ignore[union-attr]
-            symbol, "limit", side, quantity, price,
-        )
+        result = await self._submit_order(symbol, "limit", side, quantity, price)
         logger.info(
             "[binance] Limit {} {} {:.8f} @ {:.8f} — id={}",
             side.upper(), symbol, quantity, price, result.get("id"),
@@ -195,10 +199,8 @@ class BinanceExecutor:
         quantity = self._adjust_quantity(symbol, quantity)
         stop_price = self._adjust_price(symbol, stop_price)
 
-        params = {"stopPrice": stop_price}
-        result = await self._retry(
-            self._exchange.create_order,  # type: ignore[union-attr]
-            symbol, "STOP_LOSS", side, quantity, None, params,
+        result = await self._submit_order(
+            symbol, "STOP_LOSS", side, quantity, None, {"stopPrice": stop_price}
         )
         logger.info(
             "[binance] StopLoss {} {} {:.8f} trigger={:.8f} — id={}",
@@ -220,6 +222,26 @@ class BinanceExecutor:
         return result
 
     # ----------------------------------------------------------- queries
+
+    async def get_order(
+        self,
+        symbol: str,
+        order_id: str | None = None,
+        client_order_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return the order, or ``None`` if the exchange does not know it.
+
+        ``status`` is CCXT's: ``open``, ``closed`` (filled), ``canceled``,
+        ``expired`` or ``rejected``.
+        """
+        params = {"origClientOrderId": client_order_id} if client_order_id else {}
+        try:
+            return await self._retry(
+                self._exchange.fetch_order,  # type: ignore[union-attr]
+                order_id, symbol, params,
+            )
+        except ccxt.OrderNotFound:
+            return None
 
     async def get_balance(self, currency: str = "USDT") -> float:
         """Return free balance for *currency*."""
@@ -243,24 +265,21 @@ class BinanceExecutor:
 
     # ------------------------------------------------ lot size / precision
 
+    # CCXT reports Binance precision as a step size (0.001), not as a number of
+    # decimals, so ``round(x, precision)`` raises TypeError. Its own helpers
+    # handle both forms: amounts are cut down to the step, prices rounded.
+
     def _adjust_quantity(self, symbol: str, quantity: float) -> float:
-        """Round *quantity* to the exchange's lot-size precision."""
+        """Cut *quantity* down to the exchange's lot step."""
         if not self._markets_loaded or not self._exchange:
             return quantity
-        market = self._exchange.market(symbol)
-        precision = market.get("precision", {}).get("amount", 8)
-        step = market.get("limits", {}).get("amount", {}).get("min", 0)
-        if step and step > 0:
-            quantity = quantity - (quantity % step)
-        return round(quantity, precision)
+        return float(self._exchange.amount_to_precision(symbol, quantity))
 
     def _adjust_price(self, symbol: str, price: float) -> float:
-        """Round *price* to the exchange's price precision."""
+        """Round *price* to the exchange's tick size."""
         if not self._markets_loaded or not self._exchange:
             return price
-        market = self._exchange.market(symbol)
-        precision = market.get("precision", {}).get("price", 8)
-        return round(price, precision)
+        return float(self._exchange.price_to_precision(symbol, price))
 
     def _check_min_notional(
         self,
@@ -285,10 +304,70 @@ class BinanceExecutor:
                 notional, float(min_cost), symbol,
             )
 
+    # ------------------------------------------------------------- submit
+
+    async def _submit_order(
+        self,
+        symbol: str,
+        order_type: str,
+        side: str,
+        quantity: float,
+        price: float | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Send one order; never send it twice.
+
+        A timeout or 5xx does not mean the order was refused: Binance may have
+        filled it and only the reply got lost. So after such an error the order
+        is looked up by its client id, and sent again only when the exchange
+        says it does not exist. If even the lookup gets no answer, the state
+        stays unknown and :class:`OrderStateUnknown` is raised.
+        """
+        client_id = f"atb-{uuid.uuid4().hex}"[:36]
+        params = {
+            **(params or {}),
+            "newClientOrderId": client_id,
+            "recvWindow": _RECV_WINDOW_MS,
+        }
+        last_exc: Exception | None = None
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                return await self._exchange.create_order(  # type: ignore[union-attr]
+                    symbol, order_type, side, quantity, price, params
+                )
+            except ccxt.NetworkError as exc:  # timeout, 5xx, rate limit, ...
+                last_exc = exc
+                logger.warning(
+                    "[binance] No confirmation for order {} (attempt {}/{}): {} — looking it up",
+                    client_id, attempt, self.max_retries, exc,
+                )
+            except ccxt.ExchangeError as exc:
+                logger.error("[binance] Order rejected: {}", exc)
+                raise
+
+            await asyncio.sleep(_LOOKUP_DELAY_S)
+            try:
+                found = await self.get_order(symbol, client_order_id=client_id)
+            except Exception as exc:
+                raise OrderStateUnknown(
+                    f"Binance never confirmed order {client_id} on {symbol}", client_id
+                ) from exc
+            if found is not None:
+                logger.info("[binance] Order {} had gone through", client_id)
+                return found
+
+        raise RuntimeError(
+            f"Binance did not accept the order after {self.max_retries} attempts"
+        ) from last_exc
+
     # -------------------------------------------------------------- retry
 
     async def _retry(self, coro_func: Any, *args: Any, **kwargs: Any) -> Any:
-        """Retry a CCXT call up to *max_retries* times on transient errors."""
+        """Retry a CCXT call up to *max_retries* times on transient errors.
+
+        Only for calls that are safe to repeat (queries, cancel). Orders go
+        through :meth:`_submit_order`.
+        """
         last_exc: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             try:
@@ -305,6 +384,8 @@ class BinanceExecutor:
                     attempt, self.max_retries, exc, wait,
                 )
                 await asyncio.sleep(wait)
+            except ccxt.OrderNotFound:
+                raise  # an answer, not a fault; callers decide what it means
             except ccxt.ExchangeError as exc:
                 logger.error("[binance] Exchange error (non-retryable): {}", exc)
                 raise

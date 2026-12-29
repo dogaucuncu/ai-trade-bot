@@ -15,13 +15,17 @@ from __future__ import annotations
 
 import asyncio
 import os
+import uuid
 from datetime import datetime, time
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from loguru import logger
 
+from src.execution.order_manager import OrderStateUnknown
+
 try:
+    from alpaca.common.exceptions import APIError  # type: ignore[import-untyped]
     from alpaca.trading.client import TradingClient  # type: ignore[import-untyped]
     from alpaca.trading.requests import (
         GetOrdersRequest,
@@ -191,6 +195,28 @@ class AlpacaExecutor:
 
     # ---------------------------------------------------------- queries
 
+    async def get_order(
+        self,
+        symbol: str = "",
+        order_id: str | None = None,
+        client_order_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return the order, or ``None`` if Alpaca does not know it."""
+
+        def _fetch() -> dict[str, Any] | None:
+            try:
+                if client_order_id:
+                    order = self._client.get_order_by_client_id(client_order_id)
+                else:
+                    order = self._client.get_order_by_id(order_id)
+            except APIError as exc:
+                if exc.status_code == 404:
+                    return None
+                raise
+            return self._as_dict(order)
+
+        return await self._retry_sync(_fetch)
+
     async def get_balance(self) -> dict[str, float]:
         """Return account cash and equity.
 
@@ -251,23 +277,57 @@ class AlpacaExecutor:
 
     # -------------------------------------------------------------- retry
 
+    @staticmethod
+    def _as_dict(order: Any) -> dict[str, Any]:
+        return {
+            "id": str(order.id),
+            "symbol": order.symbol,
+            "status": order.status.value if order.status else "unknown",
+            "filled": float(order.filled_qty) if order.filled_qty else 0,
+            "price": float(order.filled_avg_price) if order.filled_avg_price else 0,
+        }
+
     async def _submit(self, request: Any) -> dict[str, Any]:
-        """Submit an order request via the synchronous client, wrapped async."""
+        """Send one order; never send it twice.
 
-        def _do() -> dict[str, Any]:
-            order = self._client.submit_order(request)
-            return {
-                "id": str(order.id),
-                "symbol": order.symbol,
-                "status": order.status.value if order.status else "unknown",
-                "filled": float(order.filled_qty) if order.filled_qty else 0,
-                "price": float(order.filled_avg_price) if order.filled_avg_price else 0,
-            }
+        A lost reply does not mean the order was refused, so after any error
+        the order is looked up by its client id and sent again only if Alpaca
+        does not know it. (Alpaca also refuses a repeated client id.)
+        """
+        request.client_order_id = client_id = f"atb-{uuid.uuid4().hex}"
+        loop = asyncio.get_running_loop()
+        last_exc: Exception | None = None
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                order = await loop.run_in_executor(None, self._client.submit_order, request)
+                return self._as_dict(order)
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    "[alpaca] No confirmation for order {} (attempt {}/{}): {} — looking it up",
+                    client_id, attempt, self.max_retries, exc,
+                )
 
-        return await self._retry_sync(_do)
+            await asyncio.sleep(2 ** attempt)
+            try:
+                found = await self.get_order(client_order_id=client_id)
+            except Exception as exc:
+                raise OrderStateUnknown(
+                    f"Alpaca never confirmed order {client_id}", client_id
+                ) from exc
+            if found is not None:
+                logger.info("[alpaca] Order {} had gone through", client_id)
+                return found
+            status = last_exc.status_code if isinstance(last_exc, APIError) else None
+            if status is not None and 400 <= status < 500 and status not in (408, 429):
+                raise last_exc  # refused for good (e.g. buying power)
+
+        raise RuntimeError(
+            f"Alpaca did not accept the order after {self.max_retries} attempts"
+        ) from last_exc
 
     async def _retry_sync(self, func: Any) -> Any:
-        """Retry a synchronous function in an executor with backoff."""
+        """Retry a repeatable call (queries, cancel) in an executor with backoff."""
         last_exc: Exception | None = None
         loop = asyncio.get_event_loop()
 
