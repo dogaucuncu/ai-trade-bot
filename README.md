@@ -224,6 +224,8 @@ AI-Trade-Bot/
 ├── test_trend_breakout.py      # Strateji = laboratuvar eşlik testi (ağsız)
 ├── test_paper_accounting.py    # Paper muhasebe, rejim kapısı, motor testleri (ağsız)
 ├── test_live_orders.py         # Canlı emir güvenliği: çift emir, başarısız kapanış (ağsız)
+├── test_live_balance.py        # Canlı bakiye ölçümü: alım zarar sayılmaz (ağsız)
+├── test_circuit_breaker_feed.py # Devre kesicinin piyasa verisiyle beslenmesi (ağsız)
 └── test_enhancements.py        # Haber/duygu kapısı ve eski strateji testleri (ağsız)
 ```
 
@@ -419,6 +421,10 @@ Canlı modda emir güvenliği (`test_live_orders.py` denetler):
 - **Kapanmayan pozisyon kapandı sayılmaz:** Satış onaylanmazsa pozisyon açık kalır,
   stop geri konur, bir kez bildirim gider ve bot her dakika yeniden dener.
 - **Borsadaki stop zaten tetiklendiyse** ikinci satış yapılmaz.
+- **Alım zarar sayılmaz** (`test_live_balance.py`): Bakiye, hesaptaki USDT ile açık
+  pozisyonların maliyetinin toplamıdır; %15 düşüş sınırı buna göre ölçülür.
+- `INITIAL_CAPITAL` hesaptaki tutara eşit olmalı: hesapta bunun %85'inden azı varsa bot
+  bunu düşüş sayar, `EMERGENCY` durumunda kalır ve işlem açmaz.
 - Bot bir emrin akıbetini öğrenemezse bunu bildirir; o durumda borsa hesabını elle
   kontrol edin.
 

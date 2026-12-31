@@ -61,7 +61,7 @@ class BinanceExecutor:
     --------
     >>> exec = BinanceExecutor(testnet=True)
     >>> await exec.initialize()
-    >>> bal = await exec.get_balance()
+    >>> account = await exec.get_balances()
     """
 
     def __init__(
@@ -243,14 +243,19 @@ class BinanceExecutor:
         except ccxt.OrderNotFound:
             return None
 
-    async def get_balance(self, currency: str = "USDT") -> float:
-        """Return free balance for *currency*."""
+    async def get_balances(self) -> dict[str, dict[str, float]]:
+        """Return the account as ``{"total": {...}, "used": {...}}`` per currency.
+
+        ``used`` is the part locked by open orders (e.g. a resting stop-loss
+        locks the coins it would sell); ``total`` includes it.
+        """
         balance = await self._retry(
             self._exchange.fetch_balance,  # type: ignore[union-attr]
         )
-        free = float(balance.get("free", {}).get(currency, 0))
-        logger.debug("[binance] Balance {} = {:.4f}", currency, free)
-        return free
+        return {
+            part: {cur: float(amount or 0.0) for cur, amount in balance[part].items()}
+            for part in ("total", "used")
+        }
 
     async def get_open_orders(
         self, symbol: str | None = None
