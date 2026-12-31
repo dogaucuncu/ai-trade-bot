@@ -554,9 +554,13 @@ NORMAL ──→ CAUTIOUS ──→ HALTED ──→ EMERGENCY
 | Durum | Tetikleyici | Eylem |
 |-------|------------|-------|
 | `NORMAL` | — | Tüm işlemler aktif |
-| `CAUTIOUS` | Flash crash (>%5 / 1dk), stale data (>30s) | Yeni giriş duraklatılır |
-| `HALTED` | Günlük kayıp limiti, API bağlantı kopması | Trading durdurulur |
+| `CAUTIOUS` | Flash crash (herhangi bir coin'de >%5 / 1dk), stale data (son 1dk mumu kapanalı >30s) | Yeni giriş duraklatılır |
+| `HALTED` | Günlük kayıp limiti, API bağlantı kopması (fiyat akışı ya da canlı modda bakiye isteği yanıtsız) | Yeni giriş durdurulur |
 | `EMERGENCY` | Max drawdown (%15) aşılması | Tüm pozisyonlar kapatılır |
+
+`CAUTIOUS` ve `HALTED` yalnız yeni girişi durdurur: açık pozisyonların stop-loss,
+take-profit ve strateji çıkışları her dakika izlenmeye devam eder. Durum her
+dakika yeniden hesaplanır; tetikleyen koşul bitince girişler kendiliğinden açılır.
 
 ### Position Sizing (Kelly Criterion)
 ```python
