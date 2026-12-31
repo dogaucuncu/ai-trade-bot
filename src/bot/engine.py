@@ -208,9 +208,9 @@ class BotEngine:
         # Wall-clock 15-minute slot last evaluated; ensures the 15m strategy set
         # runs once per slot (and immediately on the first tick after start).
         self._last_15m_slot: Any = None
-        # Live mode: did the last balance request get an answer? _get_balance()
-        # hides a failure behind the starting capital, so the circuit breaker
-        # has to learn about it from here.
+        # Live mode: the last balance the exchange reported, and whether the
+        # latest request got an answer (see _get_balance).
+        self._live_balance: float = capital
         self._balance_ok = True
 
         logger.info(
@@ -1355,25 +1355,54 @@ class BotEngine:
     # ------------------------------------------------------------ helpers
 
     async def _get_balance(self) -> float:
-        """Return the current total balance in USD.
-        
-        In dry-run mode returns the paper cash balance: initial capital plus
-        realised net P&L (open positions are not counted; see _record_equity
-        for equity incl. unrealised P&L).
+        """Account cash in USD, with open positions counted at their cost.
+
+        Both modes mean the same thing by it: opening a position does not change
+        the balance, closing one changes it by the net P&L. Paper cash is kept
+        that way. On the exchange the coins are paid for in USDT, so their cost
+        is added back; the free USDT alone made every purchase look like a loss
+        and set off the drawdown EMERGENCY once 15 % was invested.
+
+        If the exchange does not answer, the last known balance is returned and
+        ``_balance_ok`` tells the circuit breaker about it.
         """
         if self.dry_run:
             return self._paper_cash
-
+        if self._binance_exec is None:
+            return self._live_balance
         try:
-            if self._binance_exec:
-                bal = await self._binance_exec.get_balance("USDT")
-                self._balance_ok = True
-                if bal > 0:
-                    return bal
+            account = await self._binance_exec.get_balances()
+            balance = account["total"].get("USDT", 0.0)
+            for pos in list(self._positions.values()):
+                # Stocks are paid for from the Alpaca account, not from USDT.
+                if "/" not in pos.symbol or pos.side != TradeAction.BUY:
+                    continue
+                if not await self._already_sold(pos, account["used"]):
+                    balance += pos.entry_price * pos.quantity + pos.fees_paid
+            self._live_balance = balance
+            self._balance_ok = True
         except Exception:
             self._balance_ok = False
             logger.exception("[engine] Balance fetch failed")
-        return self.capital  # fallback
+        return self._live_balance
+
+    async def _already_sold(self, pos: Position, locked: dict[str, float]) -> bool:
+        """Has the exchange sold *pos* without the engine having booked it yet?
+
+        Its money is then back in USDT and must not be counted a second time.
+        """
+        if pos.pending_close_id:
+            order_ref = {"client_order_id": pos.pending_close_id}
+        elif pos.stop_order_id:
+            # A resting stop locks the coins it would sell (slightly less than
+            # the position, because of lot rounding): still there, still held.
+            if locked.get(pos.symbol.split("/")[0], 0.0) >= pos.quantity * 0.9:
+                return False
+            order_ref = {"order_id": pos.stop_order_id}
+        else:
+            return False
+        order = await self._binance_exec.get_order(pos.symbol, **order_ref)
+        return bool(order) and str(order.get("status") or "").lower() in self._FILLED_STATES
 
     def _get_executor(self, symbol: str) -> Any:
         """Pick the correct executor based on symbol format."""
@@ -1563,18 +1592,11 @@ class BotEngine:
             )
 
     def equity(self, balance: float) -> float:
-        """Account equity = cash + open positions.
+        """Account equity = *balance* + (fee-net) unrealised P&L.
 
-        Paper cash is never reduced when a position opens, so only the
-        (fee-net) unrealised P&L is added. In live mode the free USDT balance
-        already paid for the coins, so the positions' market value is added.
+        ``_get_balance`` already counts open positions at their cost.
         """
-        if self.dry_run:
-            return balance + sum(p.unrealized_pnl for p in self._positions.values())
-        return balance + sum(
-            p.entry_price * p.quantity + p.unrealized_pnl + p.fees_paid
-            for p in self._positions.values()
-        )
+        return balance + sum(p.unrealized_pnl for p in self._positions.values())
 
     async def _record_equity(self, balance: float) -> None:
         """Write an equity snapshot for honest paper/live performance tracking."""

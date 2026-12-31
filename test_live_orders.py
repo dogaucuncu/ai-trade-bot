@@ -74,6 +74,9 @@ class FakeBinance:
             if fault == "reply_lost":
                 raise ccxt.RequestTimeout("timeout")
             return self.orders[q["newClientOrderId"]]
+        if "/account" in url:
+            return {"balances": [{"asset": "USDT", "free": "850", "locked": "0"},
+                                 {"asset": "SOL", "free": "0.007", "locked": "1.232"}]}
         order = self.orders.get(q.get("origClientOrderId", ""))
         if order is None:
             raise ccxt.OrderNotFound("Order does not exist.")
@@ -141,6 +144,12 @@ def test_binance_refused_order_is_not_retried():
 
     fake, _ = asyncio.run(_with_binance(["refused"], use))
     assert len(fake.sent) == 1
+
+
+def test_binance_balances_show_what_open_orders_lock():
+    _, account = asyncio.run(_with_binance([], lambda ex: ex.get_balances()))
+    assert account["total"] == {"USDT": 850.0, "SOL": pytest.approx(1.239)}
+    assert account["used"] == {"USDT": 0.0, "SOL": 1.232}
 
 
 def test_fee_taken_in_the_coin_is_not_counted_as_held():

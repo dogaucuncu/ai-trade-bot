@@ -114,7 +114,7 @@ def test_live_mode_halts_when_the_account_does_not_answer():
     eng = _engine(dry_run=False)
     eng._fetch_data = _feed({"SOL/USDT": _bars(CALM)})
     eng._binance_exec = SimpleNamespace(
-        get_balance=AsyncMock(side_effect=[RuntimeError("down"), RuntimeError("down"), 1000.0, 1000.0])
+        get_balances=AsyncMock(side_effect=[RuntimeError("down")] * 2 + [{"total": {"USDT": 1000.0}, "used": {}}] * 2)
     )
     _run(eng._tick(1))
     assert eng.circuit_breaker.state == BreakerState.HALTED
