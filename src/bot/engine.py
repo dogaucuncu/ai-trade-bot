@@ -208,6 +208,10 @@ class BotEngine:
         # Wall-clock 15-minute slot last evaluated; ensures the 15m strategy set
         # runs once per slot (and immediately on the first tick after start).
         self._last_15m_slot: Any = None
+        # Live mode: did the last balance request get an answer? _get_balance()
+        # hides a failure behind the starting capital, so the circuit breaker
+        # has to learn about it from here.
+        self._balance_ok = True
 
         logger.info(
             "BotEngine created — capital=${:.2f} crypto={} stocks={} dry_run={}",
@@ -382,15 +386,20 @@ class BotEngine:
         logger.debug("--- Tick {} ---", tick)
 
         # 1. Circuit-breaker check
-        balance = await self._get_balance()
+        balance, (last_prices, data_age_s, feed_ok) = await asyncio.gather(
+            self._get_balance(), self._market_health()
+        )
         daily_pnl = self.risk_manager.get_daily_pnl()
-        # In paper/dry-run mode market data comes straight from the public
-        # HTTP API (see _fetch_data), so the exchange *executor* isn't needed
-        # — treat the API as healthy. In live mode require a real executor.
-        api_healthy = self.dry_run or self._binance_exec is not None
+        # Paper mode only needs the public price feed. Live mode also needs a
+        # real executor whose account requests are being answered.
+        api_healthy = feed_ok and (
+            self.dry_run or (self._binance_exec is not None and self._balance_ok)
+        )
         safe, alerts = self.circuit_breaker.check_all(
             balance=balance,
             daily_pnl=daily_pnl,
+            last_prices=last_prices,
+            last_update_age_s=data_age_s,
             api_healthy=api_healthy,
         )
 
@@ -408,12 +417,9 @@ class BotEngine:
         # Best-effort daily summary at UTC date rollover.
         await self._maybe_send_daily_summary(balance)
 
-        if not safe:
-            logger.warning("Circuit breaker not safe — skipping tick: {}", alerts)
-            return
-
         # 2. Update peak equity
-        self.risk_manager.update_peak_equity(balance)
+        if safe:
+            self.risk_manager.update_peak_equity(balance)
 
         # Run the evidence-based strategy set once per wall-clock 15-minute
         # slot. Using the real clock (not a tick counter) keeps evaluation
@@ -422,13 +428,22 @@ class BotEngine:
         now = datetime.now(timezone.utc)
         slot = now.replace(minute=(now.minute // 15) * 15, second=0, microsecond=0)
         run_15m = slot != self._last_15m_slot
-        if run_15m:
+        # A paused tick leaves the slot open, so entries still get their turn
+        # if the breaker clears before the slot ends.
+        if run_15m and safe:
             self._last_15m_slot = slot
 
         # 3. Monitor open positions first: hard SL/TP every minute (intrabar
         # high/low), strategy exits once per slot on the position's own
         # timeframe.
         await self._monitor_positions(run_strategy_exits=run_15m)
+
+        # The breaker pauses new entries only. Exits above must keep running: a
+        # crash or a losing day is exactly when the stop-losses are needed.
+        if not safe:
+            logger.warning("Circuit breaker not safe — no new entries: {}", alerts)
+            await self._record_equity(await self._get_balance())
+            return
 
         # Trend breakout (4h) — evaluated right after each 4h candle closes
         # (00/04/08/12/16/20 UTC), i.e. in the first 15m slot of the new bar.
@@ -1288,6 +1303,55 @@ class BotEngine:
             return None
 
 
+    async def _market_health(self) -> tuple[list[float] | None, float, bool]:
+        """Measure the price feed for the circuit breaker.
+
+        Returns ``(last_prices, data_age_s, feed_ok)``:
+
+        * ``last_prices`` — ``[price about a minute ago, price now]`` of the
+          coin that moved the most.
+        * ``data_age_s`` — seconds since the newest 1m bar ended (0 while it is
+          still forming). It is read from the exchange's own bar times: ticks
+          are 60 s apart, so "time since our last request" would always look
+          stale. The freshest coin counts, so that one delisted pair cannot
+          pause the whole bot.
+        * ``feed_ok`` — ``False`` when no coin returned any data.
+        """
+        import pandas as pd
+
+        if not self.crypto_symbols:
+            return None, 0.0, True  # stocks only: no 24/7 feed to judge
+
+        frames = await asyncio.gather(
+            *(self._fetch_data(s, "1m", limit=3) for s in self.crypto_symbols),
+            return_exceptions=True,
+        )
+        minute = pd.Timedelta(minutes=1)
+        now = pd.Timestamp.now(tz="UTC")
+        newest = None
+        last_prices: list[float] | None = None
+        biggest_move = -1.0
+        for df in frames:
+            if isinstance(df, BaseException) or df is None or df.empty:
+                continue
+            opened = pd.to_datetime(df["timestamp"], utc=True)
+            newest = opened.iloc[-1] if newest is None else max(newest, opened.iloc[-1])
+            # Ticks run right after a bar opens, so the newest bar holds almost
+            # no movement yet. Compare with the open of the bar that was
+            # running a minute ago instead.
+            earlier = df.loc[opened <= now - minute, "open"]
+            before = float((earlier if not earlier.empty else df["open"].head(1)).iloc[-1])
+            current = float(df["close"].iloc[-1])
+            move = abs(current - before) / before if before > 0 else 0.0
+            if move > biggest_move:
+                biggest_move = move
+                last_prices = [before, current]
+
+        if newest is None:
+            return None, 0.0, False
+        age_s = max(0.0, (now - (newest + minute)).total_seconds())
+        return last_prices, age_s, True
+
     # ------------------------------------------------------------ helpers
 
     async def _get_balance(self) -> float:
@@ -1303,9 +1367,11 @@ class BotEngine:
         try:
             if self._binance_exec:
                 bal = await self._binance_exec.get_balance("USDT")
+                self._balance_ok = True
                 if bal > 0:
                     return bal
         except Exception:
+            self._balance_ok = False
             logger.exception("[engine] Balance fetch failed")
         return self.capital  # fallback
 
