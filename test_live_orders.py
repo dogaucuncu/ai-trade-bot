@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock
 import ccxt.async_support as ccxt
 import pandas as pd
 import pytest
+from loguru import logger
 
 from src.bot.engine import BotEngine
 from src.execution import alpaca_exec, binance_exec
@@ -34,6 +35,7 @@ SOL = {
     "filters": [
         {"filterType": "PRICE_FILTER", "minPrice": "0.01", "maxPrice": "10000", "tickSize": "0.01000000"},
         {"filterType": "LOT_SIZE", "minQty": "0.001", "maxQty": "90000", "stepSize": "0.00100000"},
+        {"filterType": "NOTIONAL", "minNotional": "5.00000000", "applyMinToMarket": True},
     ],
 }
 
@@ -77,10 +79,19 @@ class FakeBinance:
         if "/account" in url:
             return {"balances": [{"asset": "USDT", "free": "850", "locked": "0"},
                                  {"asset": "SOL", "free": "0.007", "locked": "1.232"}]}
+        if "/myTrades" in url:
+            return [
+                {"symbol": "SOLUSDT", "id": 1, "orderId": o["orderId"], "price": "100",
+                 "qty": o["executedQty"], "quoteQty": o["cummulativeQuoteQty"], "time": 1,
+                 "isBuyer": o["side"] == "BUY", "isMaker": False,
+                 "commission": o["fills"][0]["commission"], "commissionAsset": "SOL"}
+                for o in self.orders.values() if str(o["orderId"]) == q["orderId"]
+            ]
         order = self.orders.get(q.get("origClientOrderId", ""))
         if order is None:
             raise ccxt.OrderNotFound("Order does not exist.")
-        return order
+        # Like the real thing: only the reply to the order itself lists the fees.
+        return {k: v for k, v in order.items() if k != "fills"}
 
 
 async def _with_binance(faults, use):
@@ -158,6 +169,27 @@ def test_fee_taken_in_the_coin_is_not_counted_as_held():
     assert net_filled_quantity(order, "SOL/USDT") == pytest.approx(9.99)
     assert net_filled_quantity({"filled": 10, "fee": {"cost": 1, "currency": "USDT"}}, "SOL/USDT") == 10
     assert net_filled_quantity({"filled": 0}, "AAPL") is None
+
+
+@pytest.mark.parametrize("trades_answer", [True, False])
+def test_fee_is_known_even_if_the_reply_was_lost(trades_answer):
+    """The looked-up order has no fees: the bot believed it held 10 of 9.99 coins."""
+    faults = ["reply_lost"] + ([] if trades_answer else ["", *["never_arrived"] * 3])
+    fake, order = asyncio.run(_with_binance(
+        faults, lambda ex: ex.place_market_order("SOL/USDT", "buy", 10.0)))
+    assert len(fake.sent) == 1 and fake.faults == []
+    assert net_filled_quantity(order, "SOL/USDT") == pytest.approx(9.99)
+
+
+def test_market_order_does_not_warn_about_its_size():
+    """Without a price every one of them looked like an order of $0.00."""
+    messages = []
+    sink = logger.add(messages.append, level="WARNING")
+    try:
+        asyncio.run(_with_binance([], lambda ex: ex.place_market_order("SOL/USDT", "buy", 100.0)))
+    finally:
+        logger.remove(sink)
+    assert messages == []
 
 
 def test_order_manager_reports_what_the_account_really_holds():

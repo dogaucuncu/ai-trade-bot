@@ -62,8 +62,9 @@ class FakeAccount:
     async def place_stop_loss(self, symbol, side, quantity, stop_price):
         oid = str(len(self.orders) + 1)
         amount = int(quantity * 1000) / 1000  # lot step: a bit less than the position
-        self.orders[oid] = {"id": oid, "symbol": symbol, "status": "open",
-                            "amount": amount, "stop": stop_price, "average": None}
+        self.orders[oid] = {"id": oid, "clientOrderId": f"atb-{oid}", "symbol": symbol,
+                            "status": "open", "amount": amount, "stop": stop_price,
+                            "average": None}
         return self.orders[oid]
 
     async def cancel_order(self, order_id, symbol):
@@ -73,6 +74,15 @@ class FakeAccount:
 
     async def get_order(self, symbol, order_id=None, client_order_id=None):
         return self.orders.get(order_id or client_order_id)
+
+    async def get_open_orders(self):
+        return self.open_orders()
+
+    async def close(self):
+        pass
+
+    def open_orders(self):
+        return [o for o in self.orders.values() if o["status"] == "open"]
 
     def trigger_stops(self):
         for o in self.orders.values():
@@ -88,7 +98,7 @@ def _engine(account: FakeAccount, **kw) -> BotEngine:
     )
     eng._binance_exec = account
     eng.notifier = AsyncMock()
-    eng._run_strategy_on_symbols = AsyncMock()
+    eng._run_strategy_on_symbols = AsyncMock(return_value=[])
     eng._strategy_exit = AsyncMock(return_value=None)
 
     async def fetch(symbol, timeframe, limit=100):

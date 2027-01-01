@@ -164,6 +164,11 @@ class Position:
     pending_exit: str | None = None
     # Live mode: client id of a closing order the exchange never answered for.
     pending_close_id: str | None = None
+    # Live mode: client id of a stop order the exchange never answered for. It may
+    # be resting there, so it is looked up before another one is placed.
+    pending_stop_id: str | None = None
+    # Live mode: the owner already knows that the exchange stop is missing.
+    stop_alerted: bool = False
 
     # -- helpers -------------------------------------------------------------
 

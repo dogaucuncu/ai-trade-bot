@@ -68,9 +68,14 @@ async def build_report(db_url: str | None = None, initial_capital: float | None 
     storage = Storage(db_url or settings.db_url)
     await storage.init_db()
     try:
-        curve = await storage.get_equity_curve()
-        trades = await storage.get_trades(limit=1_000_000)
-        open_pos = await storage.get_open_positions(mode=curve[-1]["mode"] if curve else None)
+        # The report covers one account: the one the bot ran on last. Paper and
+        # live share the database, and a curve of both shows jumps between them.
+        mode = await storage.get_last_mode()
+        curve = await storage.get_equity_curve(mode=mode) if mode else []
+        # Only trades booked in this mode by the fee-aware engine count (rows
+        # without a mode predate the 2026-12-01 accounting fix).
+        pnls = await storage.get_closed_pnls(mode) if mode else []
+        open_pos = await storage.get_open_positions(mode=mode)
     finally:
         await storage.close()
 
@@ -83,10 +88,6 @@ async def build_report(db_url: str | None = None, initial_capital: float | None 
     capital = initial_capital if initial_capital is not None else settings.initial_capital
     hourly = _hourly_equity(curve)
     rets = returns_from_equity(hourly.to_list())
-    # Only trades booked in this run's mode by the fee-aware engine count
-    # (rows without a mode predate the 2026-12-01 accounting fix).
-    mode = curve[-1]["mode"]
-    pnls = [t["pnl"] for t in trades if t.get("pnl") is not None and t.get("mode") == mode]
 
     first_ts = pd.Timestamp(curve[0]["timestamp"])
     last_ts = pd.Timestamp(curve[-1]["timestamp"])
@@ -132,7 +133,7 @@ async def build_report(db_url: str | None = None, initial_capital: float | None 
 
     return (
         "=" * 64 + "\n"
-        f"  PAPER/LIVE PERFORMANCE ({curve[-1]['mode']})\n"
+        f"  PAPER/LIVE PERFORMANCE ({mode})\n"
         f"  {first_ts} -> {last_ts}  ({span_days:.1f} days, "
         f"{hours_running} hours with the bot running)\n"
         + "=" * 64 + "\n"

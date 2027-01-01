@@ -17,7 +17,7 @@ rule-for-rule identical to it (the lab result is what justifies running it):
 
 Validation (2020-2026, fees 0.1 % + slippage 0.05 % per side, long only;
 ``backtest/validate_trend.py``): walk-forward out-of-sample PF 1.73 over 208
-trades, all 4 OOS years positive; BTC/ETH (not used for selection) PF 1.71;
+trades, all 4 OOS years positive; BTC/ETH (not used for selection) PF 1.80;
 every one of 96 parameter combinations had PF > 1. residual-edge-analyzer:
 low correlation with BTC (R² 0.10) but alpha not yet statistically
 significant — paper forward-testing is the next proof.

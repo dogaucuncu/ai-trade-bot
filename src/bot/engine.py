@@ -28,14 +28,20 @@ from __future__ import annotations
 import asyncio
 import signal as os_signal
 import sys
-from datetime import datetime, timezone
-from typing import Any
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Any, AsyncIterator
 
 from loguru import logger
 
-from src.execution.order_manager import OrderManager, OrderStateUnknown, OrderType
+from src.execution.order_manager import (
+    CLIENT_ID_PREFIX,
+    OrderManager,
+    OrderStateUnknown,
+    OrderType,
+)
 from src.net import verified_ssl_context
-from src.risk.circuit_breaker import CircuitBreaker
+from src.risk.circuit_breaker import BreakerState, CircuitBreaker
 from src.risk.manager import RiskManager
 from src.strategy.base import BaseStrategy, Position, Signal, TradeAction
 from src.strategy.breakout import BreakoutStrategy
@@ -83,8 +89,12 @@ class BotEngine:
         reentry_cooldown_min: int = 30,
         risk_config: Any = None,
         regime_gate: Any = None,
+        market_data_url: str = "https://api.binance.com",
     ) -> None:
         self.capital = capital
+        # Where crypto prices come from. It must be the exchange the orders go to
+        # (main.py passes settings.binance_api_url): the testnet has its own prices.
+        self._market_data_url = market_data_url
         # Symbols are normally supplied by main.py from settings.binance
         # (the single source of truth). This fallback only applies to direct
         # construction without args (e.g. tests); keep it in sync with the
@@ -112,8 +122,9 @@ class BotEngine:
         self._last_exit_eval: dict[str, int] = {}
         # Market-regime entry gate (src.risk.regime_gate.RegimeGate) or None.
         self._regime_gate = regime_gate
-        # True after shutdown(): a later run() must reconnect executors first.
+        # True after shutdown(): whoever needs the exchange next must reconnect.
         self._closed = False
+        self._connection_lock = asyncio.Lock()
         # Each run() gets a generation number; a loop whose generation is no
         # longer current exits without touching state (dashboard Stop -> Start
         # while a tick is in flight must not leave two loops trading). Ticks
@@ -128,6 +139,7 @@ class BotEngine:
         self._mode = "paper" if dry_run else "live"
         self._running = False
         self._shutdown_event = asyncio.Event()
+        self._signals_installed = False
 
         # ---- components (initialised in initialize()) --------------------
         self.risk_manager = RiskManager(capital=capital, config=risk_config)
@@ -139,7 +151,7 @@ class BotEngine:
         # long only, fees 0.1 % + slippage 0.05 % per side (backtest/edge_lab.py,
         # backtest/validate_trend.py — results in backtest/results/):
         #   * trend_breakout (4h) — walk-forward OOS PF 1.73, 208 trades, all OOS
-        #     years positive; BTC/ETH out-of-universe PF 1.71 -> ENABLED (paper).
+        #     years positive; BTC/ETH out-of-universe PF 1.80 -> ENABLED (paper).
         #   * mean_reversion (15m) — PF 0.64, lost money in 7/7 years -> DISABLED.
         #   * vwap_reversion (15m) — PF 0.66, 0/7 years -> DISABLED.
         #     (Earlier "PF > 1" readings came from short windows that included
@@ -197,7 +209,8 @@ class BotEngine:
         # and a best-effort daily summary at UTC date rollover.
         self.notifier: Any = None
         self._last_summary_date: Any = None
-        self._last_daily_pnl: float = 0.0
+        # The owner hears about an EMERGENCY once, not on every tick of it.
+        self._emergency_announced = False
 
         # ---- sentiment risk gate (opt-in, set up in initialize) ----------
         # Claude-free news/sentiment veto applied before order execution.
@@ -208,10 +221,16 @@ class BotEngine:
         # Wall-clock 15-minute slot last evaluated; ensures the 15m strategy set
         # runs once per slot (and immediately on the first tick after start).
         self._last_15m_slot: Any = None
+        # Strategy runs still owed in this slot: (strategy, symbols, timeframe,
+        # bars) for the symbols whose market data could not be read yet.
+        self._pending_runs: list[tuple[BaseStrategy, list[str], str, int]] = []
         # Live mode: the last balance the exchange reported, and whether the
         # latest request got an answer (see _get_balance).
         self._live_balance: float = capital
         self._balance_ok = True
+        # Done once per process, in the first tick in which the exchange answers.
+        self._peak_restored = False
+        self._orphans_checked = False
 
         logger.info(
             "BotEngine created — capital=${:.2f} crypto={} stocks={} dry_run={}",
@@ -232,6 +251,8 @@ class BotEngine:
         await self._recover_positions()
         # Rebuild the paper balance from realised P&L so it survives restarts.
         await self._restore_paper_cash()
+        # The same goes for the daily loss limit.
+        await self._restore_daily_pnl()
 
         logger.info("BotEngine initialised")
 
@@ -249,6 +270,52 @@ class BotEngine:
             "[engine] Paper cash restored: ${:.2f} (capital ${:.2f} + realised ${:+.2f})",
             self._paper_cash, self.capital, realised,
         )
+
+    async def _restore_daily_pnl(self) -> None:
+        """Count what was won or lost earlier today towards the daily limit."""
+        if self.storage is None:
+            return
+        midnight = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        try:
+            pnls = await self.storage.get_closed_pnls(self._mode, since=midnight)
+        except Exception:
+            logger.exception("[engine] Could not read today's P&L — counting from zero")
+            return
+        self.risk_manager.restore_daily_pnl(sum(pnls))
+
+    @property
+    def _reset_key(self) -> str:
+        return f"emergency_cleared_at:{self._mode}"
+
+    async def _restore_peak(self, balance: float) -> None:
+        """Rebuild the highest balance from the trade log (after a restart).
+
+        The drawdown used to be measured from the starting capital again after
+        every restart, so an account that had grown could lose far more than the
+        limit unnoticed. The peak is today's *balance* plus what has been lost
+        since the best moment. After :meth:`clear_emergency` only the trades
+        since then count.
+        """
+        if self.storage is None:
+            self._peak_restored = True
+            return
+        try:
+            cleared = await self.storage.get_state(self._reset_key)
+            since = datetime.fromisoformat(cleared) if cleared else None
+            pnls = await self.storage.get_closed_pnls(self._mode, since=since)
+        except Exception:
+            logger.exception("[engine] Could not read the trade log — peak not restored yet")
+            return  # tried again on the next tick
+        total = best = 0.0
+        for pnl in pnls:
+            total += pnl
+            best = max(best, total)
+        peak = balance + best - total
+        if since is None:
+            peak = max(peak, self.capital)
+        self.risk_manager.peak_equity = self.circuit_breaker.peak_equity = peak
+        self._peak_restored = True
+        logger.info("[engine] Highest balance restored: ${:.2f} (now ${:.2f})", peak, balance)
 
     async def _connect(self) -> None:
         """Create exchange executors, data collector, notifier and gates."""
@@ -321,7 +388,23 @@ class BotEngine:
             logger.warning("Sentiment gate init failed — {}", exc)
             self._sentiment_gate = None
 
-        self._closed = False
+    async def _reconnect(self) -> None:
+        """Open the connections again if shutdown() has closed them."""
+        async with self._connection_lock:
+            if self._closed:
+                await self._connect()
+                self._closed = False
+
+    @asynccontextmanager
+    async def _exchange_session(self) -> AsyncIterator[None]:
+        """Use the exchange between two ticks, also while the bot is stopped."""
+        async with self._tick_lock:
+            await self._reconnect()
+            try:
+                yield
+            finally:
+                if not self._running:
+                    await self._disconnect()
 
     def attach_regime_gate(self, gate: Any) -> None:
         """Attach the market-regime entry gate (or None to disable it)."""
@@ -337,17 +420,19 @@ class BotEngine:
         wall-clock 15-minute slot (:00/:15/:30/:45), i.e. just after each 15m
         candle closes — see :meth:`_tick`.
         """
-        if self._closed:
+        if self._shutdown_event.is_set():
             # Restart after shutdown() (dashboard Stop -> Start): give this run
             # a fresh stop event (the old loop keeps its own, already-set event
-            # and exits at once) and reopen the executors closed by shutdown().
+            # and exits at once).
             self._shutdown_event = asyncio.Event()
-            await self._connect()
         self._run_gen += 1
         gen = self._run_gen
         stop = self._shutdown_event
+        # Set before the first await: a second Start must see it, and a shutdown()
+        # still in progress must leave the connections to this run.
         self._running = True
         self._install_signal_handlers()
+        await self._reconnect()
 
         logger.info("=== BotEngine STARTED ===")
 
@@ -385,37 +470,36 @@ class BotEngine:
         """Execute one iteration of the trading loop."""
         logger.debug("--- Tick {} ---", tick)
 
+        # 0. Live: book the stops the exchange has filled, first of all — the
+        # balance below must not count the coins and the money they became.
+        if not self.dry_run:
+            await self._sync_stops()
+
         # 1. Circuit-breaker check
         balance, (last_prices, data_age_s, feed_ok) = await asyncio.gather(
             self._get_balance(), self._market_health()
         )
-        daily_pnl = self.risk_manager.get_daily_pnl()
-        # Paper mode only needs the public price feed. Live mode also needs a
-        # real executor whose account requests are being answered.
-        api_healthy = feed_ok and (
-            self.dry_run or (self._binance_exec is not None and self._balance_ok)
-        )
+        if not self._peak_restored and self._account_ok:
+            await self._restore_peak(balance)
         safe, alerts = self.circuit_breaker.check_all(
             balance=balance,
-            daily_pnl=daily_pnl,
+            daily_pnl=self.risk_manager.get_daily_pnl(),
             last_prices=last_prices,
             last_update_age_s=data_age_s,
-            api_healthy=api_healthy,
+            # Paper mode only needs the public price feed.
+            api_healthy=feed_ok and self._account_ok,
         )
-
-        if self.circuit_breaker.requires_close_all:
-            logger.critical("EMERGENCY — closing all positions")
-            if self.notifier is not None:
-                try:
-                    reason = "; ".join(alerts) if alerts else "circuit breaker EMERGENCY"
-                    await self.notifier.send_emergency_alert(reason)
-                except Exception:
-                    logger.exception("[engine] Emergency alert failed")
-            await self._close_all_positions()
-            return
 
         # Best-effort daily summary at UTC date rollover.
         await self._maybe_send_daily_summary(balance)
+
+        if self.circuit_breaker.requires_close_all:
+            logger.critical("EMERGENCY — closing all positions")
+            await self._announce_emergency("; ".join(alerts))
+            await self._close_all_positions()
+            await self._record_equity(await self._get_balance())
+            return
+        self._emergency_announced = False
 
         # 2. Update peak equity
         if safe:
@@ -437,6 +521,8 @@ class BotEngine:
         # high/low), strategy exits once per slot on the position's own
         # timeframe.
         await self._monitor_positions(run_strategy_exits=run_15m)
+        if not self.dry_run:
+            await self._place_missing_stops()
 
         # The breaker pauses new entries only. Exits above must keep running: a
         # crash or a losing day is exactly when the stop-losses are needed.
@@ -445,51 +531,17 @@ class BotEngine:
             await self._record_equity(await self._get_balance())
             return
 
-        # Trend breakout (4h) — evaluated right after each 4h candle closes
-        # (00/04/08/12/16/20 UTC), i.e. in the first 15m slot of the new bar.
-        if (
-            "trend_breakout" in self.enabled_strategies
-            and run_15m
-            and slot.hour % 4 == 0
-            and slot.minute == 0
-        ):
-            await self._run_strategy_on_symbols(
-                self.trend_breakout, self.crypto_symbols, "4h", limit=600
+        # 4. Strategies. A new slot replaces whatever the last one could not
+        # finish; within the slot only the symbols without data are run again.
+        if run_15m:
+            self._pending_runs = self._runs_due(slot)
+        runs, self._pending_runs = self._pending_runs, []
+        for strategy, symbols, timeframe, limit in runs:
+            missed = await self._run_strategy_on_symbols(
+                strategy, symbols, timeframe, limit=limit
             )
-
-        # Mean reversion (15m) — disabled by evidence (see __init__).
-        if "mean_reversion" in self.enabled_strategies and run_15m:
-            await self._run_strategy_on_symbols(
-                self.mean_reversion, self.crypto_symbols, "15m"
-            )
-
-        # VWAP reversion (15m) — disabled by evidence (see __init__).
-        if "vwap_reversion" in self.enabled_strategies and run_15m:
-            await self._run_strategy_on_symbols(
-                self.vwap_reversion, self.crypto_symbols, "15m"
-            )
-
-        # ML (15m), only on coins that have a trained model.
-        if "ml" in self.enabled_strategies and self.ml_symbols and run_15m:
-            await self._run_strategy_on_symbols(
-                self.ml_strategy, self.ml_symbols, self.ml_timeframe
-            )
-
-        # Stocks: run the enabled rule strategies each 15m slot, but only while
-        # the US market is open. ML is crypto-only (no stock models), so stocks
-        # run the rule-based edges only.
-        if self.stock_symbols and run_15m:
-            if self._is_stock_market_open():
-                for name, strat in (
-                    ("mean_reversion", self.mean_reversion),
-                    ("vwap_reversion", self.vwap_reversion),
-                ):
-                    if name in self.enabled_strategies:
-                        await self._run_strategy_on_symbols(
-                            strat, self.stock_symbols, "15m"
-                        )
-            else:
-                logger.debug("[engine] US market closed — skipping stock strategies")
+            if missed:
+                self._pending_runs.append((strategy, missed, timeframe, limit))
 
         # 5. Record an equity snapshot for honest performance tracking
         # Re-read the balance: positions closed during this tick changed it.
@@ -497,28 +549,74 @@ class BotEngine:
 
     # -------------------------------------------------- strategy execution
 
+    def _runs_due(self, slot: datetime) -> list[tuple[BaseStrategy, list[str], str, int]]:
+        """The enabled strategies to run in the 15-minute *slot*."""
+        runs: list[tuple[BaseStrategy, list[str], str, int]] = []
+        # Trend breakout (4h) — evaluated right after each 4h candle closes
+        # (00/04/08/12/16/20 UTC), i.e. in the first 15m slot of the new bar.
+        if (
+            "trend_breakout" in self.enabled_strategies
+            and slot.hour % 4 == 0
+            and slot.minute == 0
+        ):
+            runs.append((self.trend_breakout, self.crypto_symbols, "4h", 600))
+
+        # Mean / VWAP reversion (15m) — disabled by evidence (see __init__).
+        # Stocks run the same rule strategies, but only while the US market is
+        # open (ML is crypto-only, there are no stock models).
+        stocks: list[str] = []
+        if self.stock_symbols:
+            if self._is_stock_market_open():
+                stocks = self.stock_symbols
+            else:
+                logger.debug("[engine] US market closed — skipping stock strategies")
+        for name, strategy in (
+            ("mean_reversion", self.mean_reversion),
+            ("vwap_reversion", self.vwap_reversion),
+        ):
+            if name in self.enabled_strategies:
+                runs += [
+                    (strategy, symbols, "15m", 300)
+                    for symbols in (self.crypto_symbols, stocks) if symbols
+                ]
+
+        # ML (15m), only on coins that have a trained model.
+        if "ml" in self.enabled_strategies and self.ml_symbols:
+            runs.append((self.ml_strategy, self.ml_symbols, self.ml_timeframe, 300))
+        return runs
+
     async def _run_strategy_on_symbols(
         self,
         strategy: BaseStrategy,
         symbols: list[str],
         timeframe: str,
         limit: int = 300,
-    ) -> None:
+    ) -> list[str]:
         """Run a single strategy across a list of symbols.
 
         Market data for every symbol is fetched concurrently (network is the
         slow part), then signals are processed sequentially so shared state
         (open positions, risk budget) stays race-free.
+
+        Returns the symbols that could not be judged because market data was
+        missing. The caller tries them again: a 4h strategy looks at each candle
+        only once, so a single failed request used to cost the whole signal. An
+        error after that point is not repeated — an order may have been sent.
         """
+        missed: list[str] = []
         frames = await asyncio.gather(
             *(self._fetch_data(symbol, timeframe, limit=limit) for symbol in symbols),
             return_exceptions=True,
         )
 
         for symbol, df in zip(symbols, frames):
+            if isinstance(df, BaseException) or df is None or df.empty:
+                missed.append(symbol)
+                continue
             try:
-                if isinstance(df, Exception) or df is None or df.empty:
-                    continue
+                # The price right now, which an order would get. Read before the
+                # forming bar is dropped: on a later try the last close is old.
+                price = float(df["close"].iloc[-1])
 
                 # Decide on CLOSED bars only (drop the in-progress candle if the
                 # exchange already returned it).
@@ -546,16 +644,20 @@ class BotEngine:
 
                 if "timestamp" in df:
                     signal.metadata.setdefault("bar_time", df["timestamp"].iloc[-1])
-                await self._process_signal(
-                    signal,
-                    price=float(df["close"].iloc[-1]),
-                    timeframe=timeframe,
-                )
+                if not await self._process_signal(signal, price=price, timeframe=timeframe):
+                    missed.append(symbol)
 
             except Exception:
                 logger.exception(
                     "[engine] Error running {} on {}", strategy.name, symbol
                 )
+
+        if missed:
+            logger.warning(
+                "[engine] {}: no market data for {} — trying again until the slot ends",
+                strategy.name, ", ".join(missed),
+            )
+        return missed
 
     # ------------------------------------------------------ entry helpers
 
@@ -591,8 +693,11 @@ class BotEngine:
         signal: Signal,
         price: float | None = None,
         timeframe: str = "15m",
-    ) -> None:
+    ) -> bool:
         """Risk-check and potentially execute a signal.
+
+        Returns ``False`` only if the signal could not be judged for lack of
+        market data and may be tried again; ``True`` once it has been dealt with.
 
         Spot rules: with ``long_only`` a SELL signal never opens a short; it
         only closes an existing long opened by the same strategy. At most one
@@ -619,21 +724,20 @@ class BotEngine:
                     "[engine] {} SELL signal closes long {}",
                     signal.strategy_name, signal.symbol,
                 )
-                if await self._close_position(existing, price, reason="signal_exit"):
-                    self._positions.pop(existing.position_id, None)
+                await self._close_position(existing, price, reason="signal_exit")
             else:
                 logger.debug(
                     "[engine] SELL {} ignored — spot account cannot open shorts",
                     signal.symbol,
                 )
-            return
+            return True
 
         if existing is not None:
             logger.debug("[engine] {} already has an open position — skip", signal.symbol)
-            return
+            return True
         if self._in_cooldown(signal.symbol):
             logger.debug("[engine] {} in re-entry cooldown — skip", signal.symbol)
-            return
+            return True
 
         balance = await self._get_balance()
 
@@ -644,7 +748,7 @@ class BotEngine:
                 "[engine] Trade rejected — {} {} — {}",
                 signal.action.value, signal.symbol, reason,
             )
-            return
+            return True
 
         # Market-regime gate (crypto longs only). In observation mode it logs
         # the score but never blocks.
@@ -657,14 +761,18 @@ class BotEngine:
                 allow, rreason = await self._regime_gate.allows_entry(
                     signal.symbol, as_of=signal.metadata.get("bar_time")
                 )
+                undecided = self._regime_gate.data_missing
             except Exception:
-                logger.exception("[engine] Regime gate error — allowing trade")
-                allow, rreason = True, "gate error"
+                # Same rule as inside the gate: without an answer, no entry in
+                # enforce mode.
+                logger.exception("[engine] Regime gate error")
+                allow, rreason = self._regime_gate.mode != "enforce", "gate error"
+                undecided = True
             if not allow:
                 logger.info(
                     "[engine] Trade vetoed by regime — {} — {}", signal.symbol, rreason
                 )
-                return
+                return not undecided
 
         # Sentiment risk gate (opt-in). Annotates signal.metadata["sentiment"];
         # in observation mode it only logs, in enforce mode it can veto.
@@ -679,7 +787,7 @@ class BotEngine:
                     "[engine] Trade vetoed by sentiment — {} {} — {}",
                     signal.action.value, signal.symbol, sreason,
                 )
-                return
+                return True
 
         # Position sizing — risk-based, scales with capital (see
         # RiskManager.calculate_position_size): max loss ~ max_risk_per_trade of
@@ -688,7 +796,7 @@ class BotEngine:
 
         if value_usd <= 0:
             logger.info("[engine] Position size = $0 for {} — skip", signal.symbol)
-            return
+            return True
 
         if self.dry_run:
             # Paper mode: simulate a realistic fill (slippage + taker fee).
@@ -730,13 +838,13 @@ class BotEngine:
                 pnl=0.0,
                 strategy=signal.strategy_name,
             )
-            return
+            return True
 
         # Execute
         executor = self._get_executor(signal.symbol)
         if executor is None:
             logger.warning("[engine] No executor for {}", signal.symbol)
-            return
+            return True
 
         order = await self.order_manager.place_order(
             signal=signal,
@@ -771,11 +879,12 @@ class BotEngine:
                 side=signal.action.value,
                 position_id=pos.position_id,
             )
+            # Saved before anything else: from here on real coins are held.
+            await self._persist_open_position(pos, value_usd)
             # Place a protective stop-loss ON THE EXCHANGE so the position is
             # covered even if this process crashes or loses connectivity. The
             # in-process SL/TP polling in _monitor_positions is a second layer.
             await self._place_protective_stop(pos, executor)
-            await self._persist_open_position(pos, value_usd)
             logger.info(
                 "[engine] Position opened — {} {} ${:.2f}",
                 signal.action.value, signal.symbol, value_usd,
@@ -794,34 +903,143 @@ class BotEngine:
                 f"({order.metadata['unknown_client_order_id']}). Emir gerçekleşmiş "
                 f"olabilir ama bot bu pozisyonu takip ETMİYOR; borsa hesabını kontrol edin."
             )
+        return True
 
-    async def _place_protective_stop(self, position: Position, executor: Any) -> None:
+    async def _place_protective_stop(
+        self,
+        position: Position,
+        executor: Any,
+        level: float | None = None,
+        quiet: bool = False,
+    ) -> bool:
         """Rest a stop-loss order on the exchange for *position* (live only).
 
-        Best-effort: a failure is logged but does not unwind the entry — the
-        in-process monitor still guards the position. The exchange order id is
-        stored on the position so it can be cancelled before a manual close.
+        *level* defaults to the position's own stop. Returns ``False`` while no
+        stop is known to rest there. The position stays open then, but only this
+        process guards it, so the owner is told once (unless *quiet*) and
+        :meth:`_place_missing_stops` tries again on every tick.
         """
+        level = position.stop_loss if level is None else level
         close_side = "sell" if position.side == TradeAction.BUY else "buy"
         try:
             result = await executor.place_stop_loss(
-                position.symbol, close_side, position.quantity, position.stop_loss
+                position.symbol, close_side, position.quantity, level
             )
-            position.stop_order_id = result.get("id") or result.get("order_id")
-            logger.info(
-                "[engine] Protective stop placed for {} @ {:.6f} — id={}",
-                position.symbol, position.stop_loss, position.stop_order_id,
-            )
-        except OrderStateUnknown as exc:
+        except Exception as exc:
+            logger.exception("[engine] No protective stop for {}", position.symbol)
+            if isinstance(exc, OrderStateUnknown):
+                # It may be resting there after all: ask before sending another.
+                position.pending_stop_id = exc.client_order_id
+            if not quiet and not position.stop_alerted:
+                position.stop_alerted = True
+                await self._alert(
+                    f"{position.symbol}: borsaya stop emri KONAMADI ({exc}). Pozisyon "
+                    f"açık ve yalnız bot çalıştığı sürece korunuyor. Bot her dakika "
+                    f"yeniden deneyecek; borsa hesabında stop emri görünmezse elle koyun."
+                )
+            return False
+        position.stop_order_id = result.get("id") or result.get("order_id")
+        position.stop_alerted = False
+        # Saved at once: an order whose number is lost cannot be cancelled later.
+        await self._save_stop(position)
+        logger.info(
+            "[engine] Protective stop placed for {} @ {:.6f} — id={}",
+            position.symbol, level, position.stop_order_id,
+        )
+        return True
+
+    async def _place_missing_stops(self) -> None:
+        """Put back every stop that should rest on the exchange but does not."""
+        for pos in list(self._positions.values()):
+            if pos.stop_order_id or pos.pending_stop_id or pos.pending_close_id:
+                continue
+            executor = self._get_executor(pos.symbol)
+            if executor is not None:
+                await self._place_protective_stop(pos, executor)
+
+    async def _sync_stops(self) -> None:
+        """Ask the exchange what became of the resting stops (live, every tick).
+
+        A stop can fill while the bot is off, or at a price the public 1-minute
+        bars never showed. Nobody used to ask, so the bot went on believing that
+        it held the coins. A filled stop is booked at its real price; one that is
+        gone is forgotten here and put back by :meth:`_place_missing_stops`.
+        """
+        if not self._orphans_checked:
+            await self._cancel_orphan_orders()
+        waiting = [
+            (pos, executor)
+            for pos in list(self._positions.values())
+            if (pos.stop_order_id or pos.pending_stop_id)
+            and (executor := self._get_executor(pos.symbol)) is not None
+        ]
+        orders = await asyncio.gather(
+            *(self._find_stop(pos, executor) for pos, executor in waiting),
+            return_exceptions=True,
+        )
+        for (pos, _), order in zip(waiting, orders):
+            if isinstance(order, BaseException):
+                logger.warning("[engine] Stop of {} not checked: {}", pos.symbol, order)
+                continue
+            state = self._order_state(order)
+            if state in self._FILLED_STATES:
+                logger.info("[engine] The exchange has filled the stop of {}", pos.symbol)
+                await self._book_close(
+                    pos, self._fill_price(order, pos.stop_loss), pos.pending_exit or "stop_loss"
+                )
+            elif state in self._DEAD_STATES:
+                logger.warning("[engine] The stop of {} is gone ({})", pos.symbol, state)
+                pos.stop_order_id = pos.pending_stop_id = None
+            elif not pos.stop_order_id:
+                await self._adopt_stop(pos, order)
+
+    @staticmethod
+    async def _find_stop(pos: Position, executor: Any) -> dict[str, Any] | None:
+        """The position's stop as the exchange knows it (``None``: not at all)."""
+        if pos.stop_order_id:
+            return await executor.get_order(pos.symbol, order_id=pos.stop_order_id)
+        return await executor.get_order(pos.symbol, client_order_id=pos.pending_stop_id)
+
+    async def _adopt_stop(self, pos: Position, order: dict[str, Any]) -> None:
+        """A stop the exchange never confirmed turns out to rest there."""
+        pos.stop_order_id, pos.pending_stop_id = str(order["id"]), None
+        pos.stop_alerted = False
+        await self._save_stop(pos)
+
+    async def _cancel_orphan_orders(self) -> None:
+        """Cancel the bot's own open orders that no position knows about.
+
+        They are stops whose number was lost, e.g. in a crash. Such an order
+        locks the coins, so the real stop is refused, or sells them behind the
+        bot's back. Done once per start, as soon as the exchange answers. Orders
+        the owner placed by hand are never touched. (Stops on Alpaca are day
+        orders and expire by themselves.)
+        """
+        if self._binance_exec is None:
+            return
+        known = {
+            order_id
+            for p in self._positions.values()
+            for order_id in (p.stop_order_id, p.pending_stop_id, p.pending_close_id)
+        }
+        cancelled: list[str] = []
+        try:
+            for order in await self._binance_exec.get_open_orders():
+                client_id = str(order.get("clientOrderId") or "")
+                if not client_id.startswith(CLIENT_ID_PREFIX):
+                    continue
+                if client_id in known or str(order["id"]) in known:
+                    continue
+                await self._binance_exec.cancel_order(order["id"], order["symbol"])
+                cancelled.append(f"{order['symbol']} (emir {order['id']})")
+            self._orphans_checked = True
+        except Exception as exc:
+            logger.warning("[engine] Open orders not checked yet, trying again: {}", exc)
+        if cancelled:
             await self._alert(
-                f"{position.symbol}: borsa stop emrini doğrulamadı "
-                f"({exc.client_order_id}). Borsada bekleyen bir stop kalmış olabilir; "
-                f"açık emirleri kontrol edin."
-            )
-        except Exception:
-            logger.exception(
-                "[engine] Failed to place protective stop for {} — relying on "
-                "in-process monitor", position.symbol,
+                f"Botun, kaydında olmayan eski emirleri iptal edildi: {', '.join(cancelled)}. "
+                f"Bu coinler hesabınızdaysa ve panelde pozisyon olarak görünmüyorsa bot "
+                f"onları takip ETMİYOR; borsa hesabını kontrol edin."
             )
 
     # Order states as reported by CCXT (Binance) and Alpaca.
@@ -829,6 +1047,11 @@ class BotEngine:
     _DEAD_STATES = frozenset(
         {"canceled", "cancelled", "expired", "rejected", "done_for_day", "replaced"}
     )
+
+    @staticmethod
+    def _order_state(order: dict[str, Any] | None) -> str:
+        """The order's status; one the exchange does not know is ``canceled``."""
+        return str(order.get("status") or "").lower() if order else "canceled"
 
     @staticmethod
     def _fill_price(order: dict[str, Any], fallback: float) -> float:
@@ -843,15 +1066,22 @@ class BotEngine:
         the position, so selling again would sell coins that are not part of
         it. Raises when the stop could not be cancelled and may still be live.
         """
+        if position.pending_stop_id and not position.stop_order_id:
+            order = await self._find_stop(position, executor)
+            state = self._order_state(order)
+            if state in self._FILLED_STATES:
+                return order
+            if state in self._DEAD_STATES:
+                position.pending_stop_id = None
+            else:
+                await self._adopt_stop(position, order)
         if not position.stop_order_id:
             return None
         try:
             await executor.cancel_order(position.stop_order_id, position.symbol)
         except Exception as exc:
-            order = await executor.get_order(
-                position.symbol, order_id=position.stop_order_id
-            )
-            state = str(order.get("status") or "").lower() if order else "canceled"
+            order = await self._find_stop(position, executor)
+            state = self._order_state(order)
             if state in self._FILLED_STATES:
                 logger.info(
                     "[engine] Protective stop {} for {} had already filled",
@@ -879,6 +1109,16 @@ class BotEngine:
             await self.notifier.send_emergency_alert(reason)
         except Exception:
             logger.exception("[engine] Alert failed")
+
+    async def _announce_emergency(self, reason: str) -> None:
+        """Tell the owner about an EMERGENCY, once for as long as it lasts."""
+        if self._emergency_announced:
+            return
+        self._emergency_announced = True
+        await self._alert(
+            f"ACİL DURUM — {reason}. Bot bütün pozisyonları satıyor ve yeni işlem "
+            f"açmıyor. İnceledikten sonra paneldeki Clear emergency düğmesiyle kaldırabilirsiniz."
+        )
 
     # ------------------------------------------------- position monitoring
 
@@ -930,7 +1170,6 @@ class BotEngine:
         """
         import pandas as pd
 
-        closed_ids: list[str] = []
         now = datetime.now(timezone.utc)
 
         items = list(self._positions.items())
@@ -974,8 +1213,7 @@ class BotEngine:
 
                 if exit_info is not None:
                     reason, price = exit_info
-                    if await self._close_position(pos, price, reason=reason):
-                        closed_ids.append(pid)
+                    await self._close_position(pos, price, reason=reason)
                 elif pos.strategy_name == "momentum":
                     # Update trailing stop for momentum positions
                     new_stop = self.momentum.calc_trailing_stop(df, pos)
@@ -988,11 +1226,6 @@ class BotEngine:
 
             except Exception:
                 logger.exception("[engine] Error monitoring position {}", pid)
-
-        for pid in closed_ids:
-            self._positions.pop(pid, None)
-            self._last_checked.pop(pid, None)
-            self._last_exit_eval.pop(pid, None)
 
     async def _strategy_exit(
         self, pos: Position, now: datetime
@@ -1045,28 +1278,27 @@ class BotEngine:
     async def _move_stop(self, pos: Position, new_stop: float) -> bool:
         """Raise a long's stop, persist it, and move the exchange stop (live).
 
+        The in-process monitor uses the new level from now on in any case. If the
+        exchange refuses it, the old level goes back: a lower stop protects the
+        position better than none when the bot is off.
+
         Returns ``True`` if the old exchange stop turns out to have filled.
         """
         old = pos.stop_loss
-        if not self.dry_run:
-            executor = self._get_executor(pos.symbol)
+        executor = None if self.dry_run else self._get_executor(pos.symbol)
+        try:
             if executor is not None:
-                try:
-                    if await self._cancel_protective_stop(pos, executor) is not None:
-                        return True
-                    pos.stop_loss = new_stop
-                    await self._place_protective_stop(pos, executor)
-                except Exception:
-                    # The old, lower stop still rests on the exchange; the
-                    # in-process monitor uses the new one from now on.
-                    logger.exception(
-                        "[engine] Could not move the exchange stop for {}", pos.symbol
-                    )
+                if await self._cancel_protective_stop(pos, executor) is not None:
+                    return True
+                if not await self._place_protective_stop(
+                    pos, executor, new_stop, quiet=True
+                ) and not pos.pending_stop_id:
+                    await self._place_protective_stop(pos, executor, old)
+        except Exception:
+            # The old stop could not be cancelled, so it still rests there.
+            logger.exception("[engine] Could not move the exchange stop for {}", pos.symbol)
         pos.stop_loss = new_stop
-        if self.storage is not None:
-            await self._persist_open_position(
-                pos, pos.entry_price * pos.quantity
-            )
+        await self._save_stop(pos)
         logger.info(
             "[engine] Trailing stop {} {:.6f} -> {:.6f}", pos.symbol, old, new_stop
         )
@@ -1084,7 +1316,7 @@ class BotEngine:
             order = await executor.get_order(
                 position.symbol, client_order_id=position.pending_close_id
             )
-            state = str(order.get("status") or "").lower() if order else "canceled"
+            state = self._order_state(order)
             if state in self._FILLED_STATES:
                 return self._fill_price(order, exit_price)
             if state not in self._DEAD_STATES:
@@ -1110,11 +1342,7 @@ class BotEngine:
     async def _close_position(
         self, position: Position, exit_price: float, reason: str = "exit"
     ) -> bool:
-        """Close a position, book the net P&L and record the trade.
-
-        Net P&L = (exit fill − entry fill) × qty − entry fee − exit fee. In
-        paper mode the exit fill includes slippage and the result is credited
-        to the paper cash balance, so equity reflects realised results.
+        """Get out of a position and book the result.
 
         Returns ``False`` when the exchange did not confirm the sale. Nothing is
         booked then: the position stays open, its stop is put back, the owner is
@@ -1133,10 +1361,10 @@ class BotEngine:
                 )
                 first_failure = position.pending_exit is None
                 position.pending_exit = reason
-                if (
-                    executor is not None
-                    and position.stop_order_id is None
-                    and position.pending_close_id is None
+                # The stop was cancelled, or a sale is waiting for its answer.
+                await self._save_stop(position)
+                if executor is not None and not (
+                    position.stop_order_id or position.pending_stop_id or position.pending_close_id
                 ):
                     await self._place_protective_stop(position, executor)
                 if first_failure:
@@ -1148,6 +1376,20 @@ class BotEngine:
                 return False
         else:
             fill = self._exit_fill(position.side, exit_price)
+        await self._book_close(position, fill, reason)
+        return True
+
+    async def _book_close(self, position: Position, fill: float, reason: str) -> None:
+        """Record that *position* was closed at *fill* and stop tracking it.
+
+        Net P&L = (exit fill − entry fill) × qty − entry fee − exit fee. In
+        paper mode the exit fill includes slippage and the result is credited
+        to the paper cash balance, so equity reflects realised results.
+        """
+        # First of all: everything below waits for the database, and nothing may
+        # count or sell this position again in the meantime.
+        for tracked in (self._positions, self._last_checked, self._last_exit_eval):
+            tracked.pop(position.position_id, None)
 
         if position.side == TradeAction.BUY:
             gross = (fill - position.entry_price) * position.quantity
@@ -1178,23 +1420,66 @@ class BotEngine:
             pnl=pnl,
             strategy=position.strategy_name,
         )
-        return True
 
     async def _close_all_positions(self) -> None:
         """Emergency: close every open position immediately.
 
         A position the exchange did not confirm as closed stays tracked.
         """
-        for pid, pos in list(self._positions.items()):
+        for pos in list(self._positions.values()):
             try:
                 df = await self._fetch_data(pos.symbol, "1m")
-                price = float(df["close"].iloc[-1]) if df is not None and not df.empty else pos.entry_price
-                if await self._close_position(pos, price, reason="emergency"):
-                    self._positions.pop(pid, None)
-                    self._last_checked.pop(pid, None)
+                if df is not None and not df.empty:
+                    price = float(df["close"].iloc[-1])
+                elif self.dry_run:
+                    # Without a price a simulated sale would be invented.
+                    logger.warning("[engine] No price for {} — still open", pos.symbol)
+                    continue
+                else:
+                    price = pos.entry_price  # the exchange reports the real one
+                await self._close_position(pos, price, reason="emergency")
             except Exception:
                 logger.exception("[engine] Emergency close failed for {}", pos.symbol)
 
+    async def emergency_close(self, reason: str) -> list[str]:
+        """Block new entries and sell everything now, even if the bot is stopped.
+
+        Returns the symbols that are still open because a sale was not confirmed.
+        A running bot goes on trying every minute; a stopped one does not.
+        """
+        self.circuit_breaker.trigger_emergency_stop(reason=reason)
+        async with self._exchange_session():
+            await self._announce_emergency(reason)
+            await self._close_all_positions()
+            await self._record_equity(await self._get_balance())
+            return sorted(p.symbol for p in self._positions.values())
+
+    async def clear_emergency(self) -> str | None:
+        """End an EMERGENCY at the owner's request.
+
+        The drawdown is measured from today's balance from now on, also after a
+        restart. Today's loss still counts: the daily limit may keep entries
+        paused until midnight UTC. Returns why it did not work, or ``None``.
+        """
+        if self.circuit_breaker.state != BreakerState.EMERGENCY:
+            return "There is no emergency to clear"
+        async with self._exchange_session():
+            balance = await self._get_balance()
+            if not self._account_ok:
+                return "The exchange does not report the balance. Try again in a minute"
+            if self.storage is not None:
+                try:
+                    await self.storage.set_state(
+                        self._reset_key, datetime.now(timezone.utc).isoformat()
+                    )
+                except Exception:
+                    logger.exception("[engine] Could not save the end of the emergency")
+                    return "The database could not be written. See the log"
+            self.circuit_breaker.reset(balance)
+            self.risk_manager.peak_equity = balance
+            self._peak_restored = True
+            self._emergency_announced = False
+        return None
 
     # -------------------------------------------------------- data fetching
 
@@ -1269,7 +1554,7 @@ class BotEngine:
         interval = timeframe
 
         url = (
-            f"https://api.binance.com/api/v3/klines"
+            f"{self._market_data_url}/api/v3/klines"
             f"?symbol={binance_symbol}&interval={interval}&limit={limit}"
         )
 
@@ -1368,8 +1653,8 @@ class BotEngine:
         """
         if self.dry_run:
             return self._paper_cash
-        if self._binance_exec is None:
-            return self._live_balance
+        if self._binance_exec is None or self._closed:
+            return self._live_balance  # no connection (the dashboard still asks)
         try:
             account = await self._binance_exec.get_balances()
             balance = account["total"].get("USDT", 0.0)
@@ -1402,7 +1687,12 @@ class BotEngine:
         else:
             return False
         order = await self._binance_exec.get_order(pos.symbol, **order_ref)
-        return bool(order) and str(order.get("status") or "").lower() in self._FILLED_STATES
+        return self._order_state(order) in self._FILLED_STATES
+
+    @property
+    def _account_ok(self) -> bool:
+        """Is the last balance real? (Always in paper mode.)"""
+        return self.dry_run or (self._binance_exec is not None and self._balance_ok)
 
     def _get_executor(self, symbol: str) -> Any:
         """Pick the correct executor based on symbol format."""
@@ -1411,34 +1701,32 @@ class BotEngine:
         return self._alpaca_exec
 
     async def _maybe_send_daily_summary(self, balance: float) -> None:
-        """Send a daily P&L summary once per UTC day (best effort).
+        """Mail yesterday's results once per UTC day (best effort).
 
-        Captures the running daily P&L each tick; when the UTC date changes we
-        email the previous day's snapshot before the RiskManager rolls it over.
+        The numbers come from the trades booked on that day. They used to come
+        from counters that paper mode never fills and that live mode never resets.
         """
-        if self.notifier is None:
+        today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        day, self._last_summary_date = self._last_summary_date, today
+        if day is None or day == today or self.notifier is None or self.storage is None:
             return
-        today = datetime.now(timezone.utc).date()
-        if self._last_summary_date is None:
-            self._last_summary_date = today
-            self._last_daily_pnl = self.risk_manager.get_daily_pnl()
-            return
-
-        if today != self._last_summary_date:
-            try:
-                await self.notifier.send_daily_summary(
-                    {
-                        "total_pnl": self._last_daily_pnl,
-                        "total_trades": self.order_manager.total_orders,
-                        "balance": balance,
-                    }
-                )
-            except Exception:
-                logger.exception("[engine] Daily summary failed")
-            self._last_summary_date = today
-
-        # Keep the snapshot fresh so the rollover reports the right day's P&L.
-        self._last_daily_pnl = self.risk_manager.get_daily_pnl()
+        try:
+            pnls = await self.storage.get_closed_pnls(
+                self._mode, since=day, until=day + timedelta(days=1)
+            )
+            await self.notifier.send_daily_summary(
+                {
+                    "date": day.date().isoformat(),
+                    "total_pnl": sum(pnls),
+                    "total_trades": len(pnls),
+                    "win_rate": 100.0 * sum(p > 0 for p in pnls) / len(pnls) if pnls else None,
+                    "best_trade": max(pnls, default=None),
+                    "worst_trade": min(pnls, default=None),
+                    "balance": balance,
+                }
+            )
+        except Exception:
+            logger.exception("[engine] Daily summary failed")
 
     async def _notify_trade(
         self,
@@ -1501,18 +1789,18 @@ class BotEngine:
     @staticmethod
     def _symbols_with_model(symbols: list[str], timeframe: str) -> list[str]:
         """Return symbols that have a trained model *compatible* with the
-        current feature set.
+        current code.
 
-        A model is only used if its saved ``feature_columns`` match the
-        current :data:`src.ml.lstm_model._FEATURE_COLUMNS`. A stale model
-        (trained on a different feature set) is skipped so the ML strategy
-        stays cleanly dormant rather than silently returning HOLD. Retrain
+        A model is only used if its saved ``feature_columns`` and
+        ``target_version`` match :mod:`src.ml.lstm_model`. A stale model
+        (trained on other features or another target) is skipped so the ML
+        strategy stays cleanly dormant rather than misreading it. Retrain
         with ``python train_model.py --symbol <COIN> --tf <TF>``.
         """
         import json
         from pathlib import Path
 
-        from src.ml.lstm_model import _FEATURE_COLUMNS
+        from src.ml.lstm_model import _FEATURE_COLUMNS, TARGET_VERSION
 
         models_dir = Path(__file__).resolve().parent.parent.parent / "models"
         out: list[str] = []
@@ -1522,16 +1810,17 @@ class BotEngine:
             if not meta.exists():
                 continue
             try:
-                cols = json.loads(meta.read_text(encoding="utf-8")).get(
-                    "feature_columns", []
-                )
+                saved = json.loads(meta.read_text(encoding="utf-8"))
             except Exception:
                 continue
-            if list(cols) == list(_FEATURE_COLUMNS):
+            if (
+                saved.get("feature_columns") == list(_FEATURE_COLUMNS)
+                and saved.get("target_version") == TARGET_VERSION
+            ):
                 out.append(s)
             else:
                 logger.warning(
-                    "[engine] Model for {} {} is stale (feature mismatch) — "
+                    "[engine] Model for {} {} is stale (other features or target) — "
                     "ML disabled for it. Retrain: python train_model.py "
                     "--symbol {} --tf {}",
                     s, timeframe, s, timeframe,
@@ -1566,6 +1855,22 @@ class BotEngine:
         except Exception:
             logger.exception(
                 "[engine] Failed to persist open position {}", position.position_id
+            )
+
+    async def _save_stop(self, position: Position) -> None:
+        """Save the numbers of an open position's orders on the exchange."""
+        if self.storage is None:
+            return
+        try:
+            await self.storage.update_open_position(
+                position.position_id,
+                stop_loss=position.stop_loss,
+                stop_order_id=position.stop_order_id,
+                pending_close_id=position.pending_close_id,
+            )
+        except Exception:
+            logger.exception(
+                "[engine] Failed to save the stop of position {}", position.position_id
             )
 
     async def _persist_close(
@@ -1646,6 +1951,10 @@ class BotEngine:
                     stop_order_id=r.get("stop_order_id"),
                     fees_paid=r.get("fees_paid") or 0.0,
                     timeframe=r.get("timeframe") or "15m",
+                    # A sale was still unanswered: the exchange is asked about it
+                    # before anything is sold again.
+                    pending_close_id=r.get("pending_close_id"),
+                    pending_exit="exit" if r.get("pending_close_id") else None,
                 )
                 self._positions[pos.position_id] = pos
                 # The persisted stop may have been trailed up since entry;
@@ -1689,55 +1998,77 @@ class BotEngine:
     # ---------------------------------------------------------- shutdown
 
     async def shutdown(self) -> None:
-        """Graceful shutdown: close executors and log summary."""
-        if not self._running:
-            return
+        """Graceful shutdown: end the loop, close the connections, log a summary.
 
-        self._running = False
-        self._closed = True
+        Returns once the connections are closed, also if another caller is already
+        closing them: the program ends after this and would cut that short.
+        """
+        stopping, self._running = self._running, False
         self._shutdown_event.set()
+        if stopping:
+            logger.info("=== BotEngine shutting down ===")
 
-        logger.info("=== BotEngine shutting down ===")
+        # A tick in flight may be waiting for the exchange's answer to an order.
+        # Closing the connection under it would leave that order unconfirmed.
+        async with self._tick_lock:
+            if self._running:
+                return  # started again in the meantime
+            await self._disconnect()
 
-        # Close exchange connections
-        if self._binance_exec:
-            try:
-                await self._binance_exec.close()
-            except Exception:
-                logger.exception("Error closing Binance connection")
+        if stopping:
+            logger.info(
+                "Final state: {} open positions, {} total orders, daily PnL=${:.2f}",
+                len(self._positions),
+                self.order_manager.total_orders,
+                self.risk_manager.get_daily_pnl(),
+            )
+            logger.info("=== BotEngine STOPPED ===")
 
-        # Close the data collector's CCXT session (used for the stock feed).
-        if self._collector:
-            try:
-                await self._collector.close()
-            except Exception:
-                logger.exception("Error closing data collector")
+    async def _disconnect(self) -> None:
+        """Close everything :meth:`_connect` has opened."""
+        async with self._connection_lock:
+            if self._closed:
+                return
+            self._closed = True
 
-        # Close the shared HTTP session used for the Binance data feed.
-        if self._http_session is not None and not self._http_session.closed:
-            try:
-                await self._http_session.close()
-            except Exception:
-                logger.exception("Error closing HTTP session")
+            # Close exchange connections
+            if self._binance_exec:
+                try:
+                    await self._binance_exec.close()
+                except Exception:
+                    logger.exception("Error closing Binance connection")
 
-        # Stop the notification email worker.
-        if self.notifier:
-            try:
-                await self.notifier.stop()
-            except Exception:
-                logger.exception("Error stopping notifier")
+            # Close the data collector's CCXT session (used for the stock feed).
+            if self._collector:
+                try:
+                    await self._collector.close()
+                except Exception:
+                    logger.exception("Error closing data collector")
 
-        # Log final state
-        logger.info(
-            "Final state: {} open positions, {} total orders, daily PnL=${:.2f}",
-            len(self._positions),
-            self.order_manager.total_orders,
-            self.risk_manager.get_daily_pnl(),
-        )
-        logger.info("=== BotEngine STOPPED ===")
+            # Close the shared HTTP session used for the Binance data feed.
+            if self._http_session is not None and not self._http_session.closed:
+                try:
+                    await self._http_session.close()
+                except Exception:
+                    logger.exception("Error closing HTTP session")
+
+            # Stop the notification email worker.
+            if self.notifier:
+                try:
+                    await self.notifier.stop()
+                except Exception:
+                    logger.exception("Error stopping notifier")
 
     def _install_signal_handlers(self) -> None:
-        """Register SIGINT / SIGTERM for graceful shutdown."""
+        """Register SIGINT / SIGTERM for graceful shutdown (once per process).
+
+        The dashboard server puts its own handlers on top when it starts. Ours
+        must not replace them when the bot is restarted from the dashboard:
+        Ctrl+C would stop the bot and leave the program running.
+        """
+        if self._signals_installed:
+            return
+        self._signals_installed = True
         loop = asyncio.get_event_loop()
 
         def _handler() -> None:

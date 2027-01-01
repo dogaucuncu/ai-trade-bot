@@ -29,6 +29,11 @@ from src.risk.manager import RiskManager
 from src.strategy.base import Signal, TradeAction
 
 
+# Every order the bot sends carries a client id that starts with this, so its own
+# orders can be told apart from those the owner placed by hand.
+CLIENT_ID_PREFIX = "atb-"
+
+
 # ---------------------------------------------------------------------------
 # Enums / data classes
 # ---------------------------------------------------------------------------

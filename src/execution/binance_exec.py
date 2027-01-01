@@ -28,7 +28,7 @@ from typing import Any
 
 from loguru import logger
 
-from src.execution.order_manager import OrderStateUnknown
+from src.execution.order_manager import CLIENT_ID_PREFIX, OrderStateUnknown
 
 try:
     import ccxt.async_support as ccxt  # type: ignore[import-untyped]
@@ -41,6 +41,9 @@ except ImportError:
 # before asking "did you get it?" makes a "no" final: it can no longer arrive.
 _RECV_WINDOW_MS = 5000
 _LOOKUP_DELAY_S = 6.0
+
+# Binance's standard spot fee, used when the market data does not name one.
+_TAKER_FEE = 0.001
 
 
 class BinanceExecutor:
@@ -105,6 +108,9 @@ class BinanceExecutor:
             "options": {
                 "defaultType": "spot",
                 "loadCurrencies": False,  # skip sapi/margin endpoints (restricted on most accounts)
+                # get_open_orders() without a symbol is used once per start and
+                # costs 80 of the 6000 request units a minute.
+                "fetchOpenOrders": {"warnWithoutSymbol": False},
             },
             "aiohttp_trust_env": False,
             "verify": ssl_context,  # use certifi-backed SSL context
@@ -160,7 +166,6 @@ class BinanceExecutor:
             CCXT order response.
         """
         quantity = self._adjust_quantity(symbol, quantity)
-        self._check_min_notional(symbol, quantity)
 
         result = await self._submit_order(symbol, "market", side, quantity)
         logger.info(
@@ -290,19 +295,18 @@ class BinanceExecutor:
         self,
         symbol: str,
         quantity: float,
-        price: float | None = None,
+        price: float,
     ) -> None:
-        """Warn if order value is below Binance's minimum notional ($5–10)."""
+        """Warn if order value is below Binance's minimum notional ($5–10).
+
+        Only for orders with a price of their own. A market order has none (the
+        market data does not carry one either), so checking it took every order
+        for $0.00; its size is checked by the risk manager and by Binance.
+        """
         if not self._markets_loaded or not self._exchange:
             return
-        market = self._exchange.market(symbol)
-        min_cost = market.get("limits", {}).get("cost", {}).get("min", 5)
-        est_price = price or market.get("info", {}).get("lastPrice", 0)
-        try:
-            est_price = float(est_price)
-        except (ValueError, TypeError):
-            return
-        notional = quantity * est_price
+        min_cost = self._exchange.market(symbol).get("limits", {}).get("cost", {}).get("min", 5)
+        notional = quantity * price
         if min_cost and notional < float(min_cost):
             logger.warning(
                 "[binance] Order notional ${:.2f} below min ${:.2f} for {}",
@@ -328,7 +332,7 @@ class BinanceExecutor:
         says it does not exist. If even the lookup gets no answer, the state
         stays unknown and :class:`OrderStateUnknown` is raised.
         """
-        client_id = f"atb-{uuid.uuid4().hex}"[:36]
+        client_id = f"{CLIENT_ID_PREFIX}{uuid.uuid4().hex}"[:36]
         params = {
             **(params or {}),
             "newClientOrderId": client_id,
@@ -359,11 +363,41 @@ class BinanceExecutor:
                 ) from exc
             if found is not None:
                 logger.info("[binance] Order {} had gone through", client_id)
-                return found
+                return await self._with_fees(found, symbol, side)
 
         raise RuntimeError(
             f"Binance did not accept the order after {self.max_retries} attempts"
         ) from last_exc
+
+    async def _with_fees(
+        self, order: dict[str, Any], symbol: str, side: str
+    ) -> dict[str, Any]:
+        """Add the fees to an order that was looked up.
+
+        Only the reply to the order itself lists them. Without them the bot
+        believed it held the full amount, and every later stop and sale was
+        refused for insufficient balance. The fees come from the order's trades;
+        if those cannot be read (yet), the market's taker fee is assumed to be
+        taken from the coin: holding a little more than assumed does no harm.
+        """
+        filled = float(order.get("filled") or 0.0)
+        if filled <= 0:
+            return order
+        try:
+            trades = await self._retry(
+                self._exchange.fetch_order_trades, order["id"], symbol  # type: ignore[union-attr]
+            )
+        except Exception as exc:
+            logger.warning("[binance] Trades of order {} could not be read: {}", order["id"], exc)
+            trades = []
+        if sum(float(t.get("amount") or 0.0) for t in trades) >= filled * 0.999999:
+            fees = [t["fee"] for t in trades if t.get("fee")]
+        elif side == "buy":
+            rate = self._exchange.market(symbol).get("taker") or _TAKER_FEE  # type: ignore[union-attr]
+            fees = [{"cost": filled * rate, "currency": symbol.split("/")[0]}]
+        else:
+            fees = []
+        return {**order, "fee": None, "fees": fees}
 
     # -------------------------------------------------------------- retry
 

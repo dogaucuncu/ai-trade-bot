@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 
 from loguru import logger
 
-from src.execution.order_manager import OrderStateUnknown
+from src.execution.order_manager import CLIENT_ID_PREFIX, OrderStateUnknown
 
 try:
     from alpaca.common.exceptions import APIError  # type: ignore[import-untyped]
@@ -294,7 +294,7 @@ class AlpacaExecutor:
         the order is looked up by its client id and sent again only if Alpaca
         does not know it. (Alpaca also refuses a repeated client id.)
         """
-        request.client_order_id = client_id = f"atb-{uuid.uuid4().hex}"
+        request.client_order_id = client_id = f"{CLIENT_ID_PREFIX}{uuid.uuid4().hex}"
         loop = asyncio.get_running_loop()
         last_exc: Exception | None = None
         for attempt in range(1, self.max_retries + 1):

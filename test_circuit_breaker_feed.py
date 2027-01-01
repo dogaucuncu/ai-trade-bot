@@ -30,7 +30,7 @@ def _engine(**kw) -> BotEngine:
     kw.setdefault("crypto_symbols", ["SOL/USDT"])
     kw.setdefault("dry_run", True)
     eng = BotEngine(**kw)
-    eng._run_strategy_on_symbols = AsyncMock()
+    eng._run_strategy_on_symbols = AsyncMock(return_value=[])
     return eng
 
 

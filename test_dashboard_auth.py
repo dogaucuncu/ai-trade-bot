@@ -28,7 +28,7 @@ def test_correct_token_passes():
     assert dash.require_token(dash.DASHBOARD_TOKEN) is None
 
 
-@pytest.mark.parametrize("path", ["start", "stop", "emergency-stop"])
+@pytest.mark.parametrize("path", ["start", "stop", "emergency-stop", "clear-emergency"])
 def test_control_endpoints_need_the_token(path):
     client = TestClient(dash.app, base_url="http://127.0.0.1")
     assert client.post(f"/api/bot/{path}").status_code == 403

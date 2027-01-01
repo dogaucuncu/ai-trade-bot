@@ -2,7 +2,7 @@
 AI Trade Bot — Async SQLite storage layer.
 
 Uses SQLAlchemy 2.x async engine with aiosqlite to persist closed trades,
-equity snapshots and open positions (restart recovery).
+equity snapshots, open positions (restart recovery) and a few bot-wide values.
 
 Usage::
 
@@ -19,7 +19,7 @@ import datetime as dt
 from typing import Optional, Sequence
 
 from loguru import logger
-from sqlalchemy import Column, DateTime, Float, Integer, String, delete, select
+from sqlalchemy import Column, DateTime, Float, Integer, String, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
@@ -108,12 +108,24 @@ class OpenPosition(Base):
     # paper | live. Both modes share this file: without the mode a live run took
     # over simulated positions and sold coins the bot had never bought.
     mode: str = Column(String(10), nullable=True)
+    # Client id of a closing sale the exchange never answered for. After a restart
+    # the bot must ask about it before it sells the same coins again.
+    pending_close_id: str = Column(String(40), nullable=True)
 
     def __repr__(self) -> str:
         return (
             f"<OpenPosition {self.side} {self.quantity} {self.symbol} "
             f"@ {self.entry_price}>"
         )
+
+
+class BotState(Base):
+    """A single named value that must survive a restart."""
+
+    __tablename__ = "bot_state"
+
+    key: str = Column(String(60), primary_key=True)
+    value: str = Column(String(200), nullable=False)
 
 
 # =====================================================================
@@ -179,6 +191,7 @@ class Storage:
         for name, ddl in (
             ("fees_paid", "FLOAT DEFAULT 0.0"),
             ("timeframe", "VARCHAR(8) DEFAULT '15m'"),
+            ("pending_close_id", "VARCHAR(40)"),
         ):
             if name not in cols:
                 conn.execute(text(f"ALTER TABLE open_positions ADD COLUMN {name} {ddl}"))
@@ -256,11 +269,14 @@ class Storage:
         self,
         symbol: Optional[str] = None,
         limit: int = 100,
+        mode: str | None = None,
     ) -> list[dict]:
-        """Return recent trades as a list of dicts."""
+        """Return recent trades as a list of dicts (with *mode*: of that account)."""
         stmt = select(Trade).order_by(Trade.timestamp.desc()).limit(limit)
         if symbol:
             stmt = stmt.where(Trade.symbol == symbol)
+        if mode is not None:
+            stmt = stmt.where(Trade.mode == mode)
 
         async with self._session_factory() as session:
             result = await session.execute(stmt)
@@ -317,33 +333,64 @@ class Storage:
 
     async def get_equity_curve(
         self,
-        limit: int = 100_000,
-        since: Optional[dt.datetime] = None,
+        mode: str,
+        limit: int | None = None,
     ) -> list[dict]:
-        """Return the most recent *limit* equity snapshots, oldest first.
+        """Return the equity snapshots of one account, oldest first.
 
-        (Ordering ascending before LIMIT used to return the OLDEST rows, so a
-        long run's dashboard chart froze at its first ``limit`` points.)
+        *mode* is ``paper`` or ``live``: both share this table, and mixing two
+        accounts in one curve shows a drawdown that never happened. With *limit*
+        only the most recent rows are returned. (Ordering ascending before LIMIT
+        used to return the OLDEST rows, so a long run's chart froze.)
         """
-        stmt = select(EquitySnapshot).order_by(EquitySnapshot.timestamp.desc()).limit(limit)
-        if since is not None:
-            stmt = stmt.where(EquitySnapshot.timestamp >= since)
-
+        # Plain columns, not ORM objects: a year of minutes is half a million rows.
+        fields = ("timestamp", "equity", "balance", "daily_pnl", "open_positions", "mode")
+        stmt = (
+            select(*(getattr(EquitySnapshot, name) for name in fields))
+            .where(EquitySnapshot.mode == mode)
+            .order_by(EquitySnapshot.timestamp.desc())
+            .limit(limit)
+        )
         async with self._session_factory() as session:
-            result = await session.execute(stmt)
-            rows: Sequence[EquitySnapshot] = list(reversed(result.scalars().all()))
+            rows = (await session.execute(stmt)).all()
+        return [dict(zip(fields, row)) for row in reversed(rows)]
 
-        return [
-            {
-                "timestamp": r.timestamp,
-                "equity": r.equity,
-                "balance": r.balance,
-                "daily_pnl": r.daily_pnl,
-                "open_positions": r.open_positions,
-                "mode": r.mode,
-            }
-            for r in rows
-        ]
+    async def get_last_mode(self) -> str | None:
+        """``paper`` or ``live``: the account the newest snapshot belongs to."""
+        stmt = select(EquitySnapshot.mode).order_by(EquitySnapshot.timestamp.desc()).limit(1)
+        async with self._session_factory() as session:
+            return (await session.execute(stmt)).scalar_one_or_none()
+
+    async def get_max_drawdown(self, mode: str) -> float:
+        """Deepest fall from a peak over ALL snapshots of *mode* (0.20 = 20 %).
+
+        Computed by the database: one snapshot a minute is half a million rows a
+        year, too many to load for every refresh of the dashboard.
+        """
+        peak = func.max(EquitySnapshot.equity).over(
+            order_by=(EquitySnapshot.timestamp, EquitySnapshot.id), rows=(None, 0)
+        ).label("peak")
+        rows = (
+            select(EquitySnapshot.equity, peak).where(EquitySnapshot.mode == mode).subquery()
+        )
+        stmt = select(func.max((rows.c.peak - rows.c.equity) / rows.c.peak)).where(rows.c.peak > 0)
+        async with self._session_factory() as session:
+            return float((await session.execute(stmt)).scalar_one() or 0.0)
+
+    # ------------------------------------------------------------------
+    # Bot-wide values
+    # ------------------------------------------------------------------
+
+    async def get_state(self, key: str) -> str | None:
+        """Return a value saved with :meth:`set_state`, or ``None``."""
+        async with self._session_factory() as session:
+            row = await session.get(BotState, key)
+            return row.value if row else None
+
+    async def set_state(self, key: str, value: str) -> None:
+        async with self._session_factory() as session:
+            await session.merge(BotState(key=key, value=value))
+            await session.commit()
 
     # ------------------------------------------------------------------
     # Open positions (state persistence / recovery)
@@ -394,6 +441,32 @@ class Storage:
             await session.commit()
         logger.debug("Open position {} persisted ({} {})", position_id, side, symbol)
 
+    async def update_open_position(
+        self,
+        position_id: str,
+        *,
+        stop_loss: float,
+        stop_order_id: str | None,
+        pending_close_id: str | None,
+    ) -> None:
+        """Save what changed on the exchange for a position that is already stored.
+
+        A plain UPDATE: unlike :meth:`save_open_position` it can never bring back
+        the row of a position that has been closed.
+        """
+        async with self._session_factory() as session:
+            await session.execute(
+                update(OpenPosition)
+                .where(OpenPosition.position_id == position_id)
+                .values(
+                    stop_loss=stop_loss,
+                    stop_order_id=stop_order_id,
+                    pending_close_id=pending_close_id,
+                )
+            )
+            await session.commit()
+        logger.debug("Open position {} updated (stop {})", position_id, stop_order_id)
+
     async def delete_open_position(self, position_id: str) -> None:
         """Remove an open-position row once it has been closed."""
         async with self._session_factory() as session:
@@ -431,6 +504,7 @@ class Storage:
                 "fees_paid": r.fees_paid or 0.0,
                 "timeframe": r.timeframe or "15m",
                 "mode": r.mode,
+                "pending_close_id": r.pending_close_id,
             }
             for r in rows
         ]
@@ -439,11 +513,31 @@ class Storage:
         """Sum of realised net P&L, used to rebuild the paper balance on
         restart. With *mode*, only trades recorded in that mode count (rows
         without a mode predate the fee-aware accounting and are ignored)."""
-        from sqlalchemy import func
-
         stmt = select(func.coalesce(func.sum(Trade.pnl), 0.0))
         if mode is not None:
             stmt = stmt.where(Trade.mode == mode)
         async with self._session_factory() as session:
             result = await session.execute(stmt)
             return float(result.scalar_one())
+
+    async def get_closed_pnls(
+        self,
+        mode: str,
+        since: dt.datetime | None = None,
+        until: dt.datetime | None = None,
+    ) -> list[float]:
+        """Net P&L of every closed trade of *mode*, oldest first.
+
+        *since* (inclusive) and *until* (exclusive) are UTC times.
+        """
+        stmt = (
+            select(Trade.pnl)
+            .where(Trade.mode == mode, Trade.pnl.is_not(None))
+            .order_by(Trade.timestamp, Trade.id)
+        )
+        if since is not None:
+            stmt = stmt.where(Trade.timestamp >= since)
+        if until is not None:
+            stmt = stmt.where(Trade.timestamp < until)
+        async with self._session_factory() as session:
+            return [float(pnl) for pnl in (await session.execute(stmt)).scalars()]

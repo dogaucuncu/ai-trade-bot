@@ -39,6 +39,11 @@ LABEL_TO_IDX: dict[str, int] = {v: k for k, v in DIRECTION_LABELS.items()}
 UP_THRESHOLD: float = 1.003
 DOWN_THRESHOLD: float = 0.997
 
+# What a model has learnt to predict. Raise this when that changes, so that older
+# models are not used any more. 2: the move right after the last bar it is shown,
+# which is how predict() is read. Models without the number learnt the move after that.
+TARGET_VERSION: int = 2
+
 
 # =====================================================================
 # PyTorch module
@@ -326,18 +331,19 @@ class LSTMPredictor:
             len(df), lookback, val_split,
         )
 
-        # Feature engineering
+        # Feature engineering. The newest bar has no next close, so no label either.
         df = _add_features(df)
-        labels = _generate_labels(df)
+        labels = _generate_labels(df).iloc[:-1]
+        df = df.iloc[:-1]
 
         # Determine available features
         available = [c for c in _FEATURE_COLUMNS if c in df.columns]
         self._feature_columns = available
         logger.debug("Using {} features: {}", len(available), available)
 
-        # Drop rows where features or label are NaN
+        # Drop rows where features are NaN
         feature_df = df[available].copy()
-        valid_mask = feature_df.notna().all(axis=1) & labels.notna()
+        valid_mask = feature_df.notna().all(axis=1)
         feature_df = feature_df.loc[valid_mask].reset_index(drop=True)
         labels = labels.loc[valid_mask].reset_index(drop=True)
 
@@ -353,13 +359,14 @@ class LSTMPredictor:
         # min/max into the model and silently inflates every backtest.
         #
         # Sequences are built as X[k] = features[k : k+lookback] with target
-        # labels[k+lookback]. The chronological split happens at `split_idx`
-        # in sequence-space, so the training sequences/labels touch feature
-        # rows up to (split_idx + lookback). We fit the scaler strictly on
-        # those rows, then transform the entire frame with that fit.
-        n_sequences = len(feature_df) - lookback
+        # labels[k+lookback-1], the move right after the last bar in X[k]. The
+        # chronological split happens at `split_idx` in sequence-space, so the
+        # training sequences touch the feature rows before
+        # (split_idx + lookback - 1). We fit the scaler strictly on those rows,
+        # then transform the entire frame with that fit.
+        n_sequences = len(feature_df) - lookback + 1
         split_idx = int(n_sequences * (1 - val_split))
-        train_row_cutoff = max(lookback, split_idx + lookback)
+        train_row_cutoff = max(lookback, split_idx + lookback - 1)
 
         self._scaler.fit(feature_df.values[:train_row_cutoff])
         scaled = self._scaler.transform(feature_df.values)
@@ -603,6 +610,7 @@ class LSTMPredictor:
             "num_layers": self.num_layers,
             "dropout": self.dropout,
             "input_size": len(self._feature_columns),
+            "target_version": TARGET_VERSION,
         }
         meta_path = path / "metadata.json"
         meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -670,12 +678,12 @@ class LSTMPredictor:
         labels: np.ndarray,
         lookback: int,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Slide a window over features/labels to create sequences."""
+        """Slide a window over the bars; each target belongs to its last bar."""
         X: list[np.ndarray] = []
         y: list[int] = []
-        for i in range(lookback, len(features)):
-            X.append(features[i - lookback : i])
-            y.append(int(labels[i]))
+        for end in range(lookback, len(features) + 1):
+            X.append(features[end - lookback : end])
+            y.append(int(labels[end - 1]))
         return np.array(X, dtype=np.float32), np.array(y, dtype=np.int64)
 
     def _evaluate_loader(

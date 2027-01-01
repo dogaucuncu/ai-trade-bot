@@ -129,6 +129,9 @@ class DataCollector:
         async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=verified_ssl_context())) as session:
             while remaining > 0:
                 fetch_amount = min(remaining, 1000)
+                # Always the real market, also with BINANCE_TESTNET: this feeds
+                # training and research. The engine reads the prices it trades on
+                # by itself (settings.binance_api_url).
                 url = (
                     f"https://api.binance.com/api/v3/klines"
                     f"?symbol={binance_symbol}&interval={timeframe}&limit={fetch_amount}"

@@ -84,6 +84,9 @@ class RegimeGate:
         self.breadth_sma_days = breadth_sma_days
         self.ttl_s = ttl_s
         self.funding_fetch = funding_fetch
+        # True when the last allows_entry() had no BTC data to decide with: its
+        # "no" then means "ask again", not "the market is bad".
+        self.data_missing = False
         self._snapshot: RegimeSnapshot | None = None
         self._btc_daily: Any = None
         self._btc_daily_at: float = 0.0
@@ -190,6 +193,7 @@ class RegimeGate:
         the BTC rule is evaluated for that bar's day (the backtest's alignment)
         instead of whatever the cached dashboard snapshot holds.
         """
+        self.data_missing = False
         if self.mode == "off":
             return True, "gate off"
         snap = await self.snapshot()
@@ -207,6 +211,7 @@ class RegimeGate:
         # Unknown regime (BTC data unavailable): enforce mode fails CLOSED, the
         # same as the backtest (missing regime = no entry). Observe mode logs.
         if snap.btc_trend_ok is None:
+            self.data_missing = True
             if self.mode == "enforce":
                 logger.warning("[regime] BTC trend unknown — blocking {} ({})", symbol, reason)
                 return False, reason + " (data unavailable)"

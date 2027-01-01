@@ -97,11 +97,20 @@ _BASE_STYLE = """
 """
 
 
+def _signed(amount: float | None) -> str:
+    """``+$1.2500`` / ``-$0.5000``; a dash when there is nothing to report."""
+    if amount is None:
+        return "–"
+    return f"{'-' if amount < 0 else '+'}${abs(amount):.4f}"
+
+
+def _pnl_class(amount: float | None) -> str:
+    return "" if amount is None else "positive" if amount >= 0 else "negative"
+
+
 def _trade_email_html(trade: dict[str, Any]) -> str:
     """Build an HTML email body for a single trade notification."""
     pnl = trade.get("pnl", 0.0)
-    pnl_class = "positive" if pnl >= 0 else "negative"
-    pnl_sign = "+" if pnl >= 0 else ""
     action = trade.get("action", "UNKNOWN")
     symbol = html.escape(str(trade.get("symbol", "N/A")))
     price = trade.get("price", 0.0)
@@ -138,7 +147,7 @@ def _trade_email_html(trade: dict[str, Any]) -> str:
             </div>
             <div class="stat-row">
                 <span class="stat-label">P&L</span>
-                <span class="stat-value {pnl_class}">{pnl_sign}${pnl:.4f}</span>
+                <span class="stat-value {_pnl_class(pnl)}">{_signed(pnl)}</span>
             </div>
         </div>
         <div class="footer">AI Trade Bot — Automated Trading System</div>
@@ -148,45 +157,39 @@ def _trade_email_html(trade: dict[str, Any]) -> str:
 
 def _daily_summary_html(stats: dict[str, Any]) -> str:
     """Build an HTML email body for the end-of-day summary."""
-    total_pnl = stats.get("total_pnl", 0.0)
-    pnl_class = "positive" if total_pnl >= 0 else "negative"
-    pnl_sign = "+" if total_pnl >= 0 else ""
-    win_rate = stats.get("win_rate", 0.0)
-    total_trades = stats.get("total_trades", 0)
-    best = stats.get("best_trade", 0.0)
-    worst = stats.get("worst_trade", 0.0)
-    balance = stats.get("balance", settings.initial_capital)
+    total_pnl = stats["total_pnl"]
+    best, worst, win_rate = stats["best_trade"], stats["worst_trade"], stats["win_rate"]
 
     return f"""<!DOCTYPE html><html><head>{_BASE_STYLE}</head><body>
     <div class="container">
         <div class="header">
             <h1>📊 Daily Summary</h1>
-            <p>{datetime.now(timezone.utc).strftime('%Y-%m-%d')}</p>
+            <p>{stats["date"]} (UTC)</p>
         </div>
         <div class="content">
             <div class="stat-row">
                 <span class="stat-label">Total P&L</span>
-                <span class="stat-value {pnl_class}">{pnl_sign}${total_pnl:.4f}</span>
+                <span class="stat-value {_pnl_class(total_pnl)}">{_signed(total_pnl)}</span>
             </div>
             <div class="stat-row">
                 <span class="stat-label">Current Balance</span>
-                <span class="stat-value">${balance:.2f}</span>
+                <span class="stat-value">${stats["balance"]:.2f}</span>
             </div>
             <div class="stat-row">
                 <span class="stat-label">Win Rate</span>
-                <span class="stat-value">{win_rate:.1f}%</span>
+                <span class="stat-value">{"–" if win_rate is None else f"{win_rate:.1f}%"}</span>
             </div>
             <div class="stat-row">
-                <span class="stat-label">Total Trades</span>
-                <span class="stat-value">{total_trades}</span>
+                <span class="stat-label">Closed Trades</span>
+                <span class="stat-value">{stats["total_trades"]}</span>
             </div>
             <div class="stat-row">
                 <span class="stat-label">Best Trade</span>
-                <span class="stat-value positive">+${best:.4f}</span>
+                <span class="stat-value {_pnl_class(best)}">{_signed(best)}</span>
             </div>
             <div class="stat-row">
                 <span class="stat-label">Worst Trade</span>
-                <span class="stat-value negative">${worst:.4f}</span>
+                <span class="stat-value {_pnl_class(worst)}">{_signed(worst)}</span>
             </div>
         </div>
         <div class="footer">AI Trade Bot — Automated Trading System</div>
@@ -209,8 +212,7 @@ def _emergency_email_html(reason: str) -> str:
                 {safe_reason}
             </div>
             <p style="color:#94a3b8; text-align:center;">
-                The circuit breaker has been triggered. All positions are being
-                closed immediately. Manual review required.
+                Please check the dashboard and your exchange account.
             </p>
         </div>
         <div class="footer">AI Trade Bot — Automated Trading System</div>
@@ -275,8 +277,12 @@ class NotificationManager:
             logger.info("[notify] Email worker started")
 
     async def stop(self) -> None:
-        """Stop the background email worker gracefully."""
+        """Send what is still queued (30 s at most), then stop the worker."""
         if self._queue_task and not self._queue_task.done():
+            try:
+                await asyncio.wait_for(self._email_queue.join(), timeout=30)
+            except asyncio.TimeoutError:
+                logger.warning("[notify] {} email(s) not sent", self._email_queue.qsize())
             self._queue_task.cancel()
             try:
                 await self._queue_task
@@ -328,9 +334,8 @@ class NotificationManager:
         pnl = trade.get("pnl", 0.0)
         symbol = trade.get("symbol", "N/A")
         action = trade.get("action", "TRADE")
-        pnl_sign = "+" if pnl >= 0 else ""
 
-        subject = f"Trade: {action} {symbol} — {pnl_sign}${pnl:.4f}"
+        subject = f"Trade: {action} {symbol} — {_signed(pnl)}"
         body = _trade_email_html(trade)
         await self.send_email(subject, body)
 
@@ -339,7 +344,7 @@ class NotificationManager:
         )
         await self.push_notification(
             title=f"{action} {symbol}",
-            message=f"P&L: {pnl_sign}${pnl:.4f}",
+            message=f"P&L: {_signed(pnl)}",
             notification_type=level,
         )
 
@@ -349,22 +354,18 @@ class NotificationManager:
         Parameters
         ----------
         stats : dict
-            Performance stats (total_pnl, win_rate, total_trades, etc.).
+            The day's ``date``, ``total_pnl``, ``total_trades``, ``win_rate``,
+            ``best_trade`` and ``worst_trade`` (the last three ``None`` on a day
+            without trades), and the current ``balance``.
         """
-        total_pnl = stats.get("total_pnl", 0.0)
-        pnl_sign = "+" if total_pnl >= 0 else ""
-
-        subject = (
-            f"Daily Summary — {pnl_sign}${total_pnl:.4f} | "
-            f"{stats.get('total_trades', 0)} trades"
-        )
+        result = f"{_signed(stats['total_pnl'])} | {stats['total_trades']} trades"
+        subject = f"Daily Summary {stats['date']} — {result}"
         body = _daily_summary_html(stats)
         await self.send_email(subject, body)
 
         await self.push_notification(
             title="📊 Daily Summary",
-            message=f"P&L: {pnl_sign}${total_pnl:.4f} — "
-                    f"{stats.get('total_trades', 0)} trades",
+            message=f"{stats['date']}: {result}",
             notification_type="info",
         )
 
@@ -443,9 +444,11 @@ class NotificationManager:
         while True:
             try:
                 subject, body_html = await self._email_queue.get()
-                await self._send_smtp(subject, body_html)
-                self._email_timestamps.append(time.monotonic())
-                self._email_queue.task_done()
+                try:
+                    await self._send_smtp(subject, body_html)
+                    self._email_timestamps.append(time.monotonic())
+                finally:
+                    self._email_queue.task_done()
             except asyncio.CancelledError:
                 raise
             except Exception:

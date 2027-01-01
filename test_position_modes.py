@@ -26,7 +26,7 @@ def _paper(storage, account) -> BotEngine:
     eng = BotEngine(capital=1000.0, crypto_symbols=COINS, dry_run=True, storage=storage)
     eng._fetch_data = _engine(account)._fetch_data
     eng.notifier = AsyncMock()
-    eng._run_strategy_on_symbols = AsyncMock()
+    eng._run_strategy_on_symbols = AsyncMock(return_value=[])
     eng._strategy_exit = AsyncMock(return_value=None)
     return eng
 
