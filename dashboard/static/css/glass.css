@@ -204,6 +204,7 @@ body::before {
 .btn:hover { background: var(--panel-solid); }
 .btn:active { transform: scale(.96); }
 .btn[disabled] { opacity: .5; cursor: not-allowed; transform: none; }
+.btn[hidden] { display: none; }
 .btn-primary { background: var(--accent); color: #fff; border-color: transparent; }
 .btn-primary:hover { background: color-mix(in srgb, var(--accent) 88%, black); }
 .btn-danger { color: var(--loss); }

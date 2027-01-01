@@ -201,8 +201,8 @@ class CircuitBreaker:
     def trigger_emergency_stop(self, reason: str = "manual") -> None:
         """Force an immediate EMERGENCY state.
 
-        The bot engine should respond by closing all open positions. The state
-        stays EMERGENCY (no new entries) until :meth:`reset` is called.
+        :meth:`BotEngine.emergency_close` calls this and sells everything. The
+        state stays EMERGENCY (no new entries) until :meth:`reset` is called.
         """
         self._manual_emergency = reason
         self._transition(
@@ -210,10 +210,16 @@ class CircuitBreaker:
             [f"EMERGENCY STOP triggered: {reason}"],
         )
 
-    def reset(self) -> None:
-        """Return to NORMAL state (e.g. after manual review)."""
+    def reset(self, balance: float | None = None) -> None:
+        """Return to NORMAL state after the owner has reviewed the situation.
+
+        With *balance* the drawdown is measured from there on. Otherwise the next
+        check would see the same old peak and go straight back to EMERGENCY.
+        """
         old = self.state
         self._manual_emergency = None
+        if balance is not None:
+            self.peak_equity = balance
         self.state = BreakerState.NORMAL
         logger.info("[breaker] Reset from {} → NORMAL", old.value)
         self._log_transition(old, BreakerState.NORMAL, ["manual reset"])

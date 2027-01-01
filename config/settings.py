@@ -95,7 +95,9 @@ class BinanceSettings:
     # (deepest liquidity, lowest slippage). Override via CRYPTO_SYMBOLS env.
     # 2026-12-01: BTC and ETH added. With the 4h trend_breakout system the
     # 7-coin portfolio (30 % exposure spread evenly) had walk-forward OOS PF
-    # 1.75 vs 1.73, max drawdown 8.5 % vs 10.7 %, and ~59 vs ~38 trades/year.
+    # 1.75 vs 1.73 and max drawdown 8.5 % vs 10.7 % (backtest/validate_trend.py,
+    # steps 5 and 3b). That depends on where the test windows start: seven months
+    # earlier it is PF 1.57.
     default_pairs: tuple[str, ...] = (
         "BTC/USDT",
         "ETH/USDT",
@@ -339,6 +341,17 @@ class Settings:
         with ``binance.testnet`` disabled risks real funds.
         """
         return self.trading_mode == "live" and not self.binance.testnet
+
+    @property
+    def binance_api_url(self) -> str:
+        """Where the bot reads crypto prices: the exchange its orders go to.
+
+        Live mode on the testnet sends its orders there, and the testnet has its
+        own prices. Paper mode sends none and is measured on the real market.
+        """
+        if self.trading_mode == "live" and self.binance.testnet:
+            return "https://testnet.binance.vision"
+        return "https://api.binance.com"
 
     def assert_live_trading_allowed(self) -> None:
         """Abort startup if real-money trading is armed without confirmation.

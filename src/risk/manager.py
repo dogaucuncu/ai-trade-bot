@@ -9,7 +9,7 @@ Rules enforced
 * **Max risk per trade**: 1–2 % of total capital ($0.50–$1.00 on $50)
 * **Daily loss limit**: 3 % of capital
 * **Max drawdown**: 15 % from equity peak
-* **Max open positions**: 3 (small capital constraint)
+* **Max open positions**: 7 (one per coin)
 * **Max portfolio exposure**: 30 % of balance in open positions
 
 Usage
@@ -325,6 +325,14 @@ class RiskManager:
         """Return the current-day cumulative P&L."""
         self._roll_daily_pnl()
         return self._daily_pnl
+
+    def restore_daily_pnl(self, realized_today: float) -> None:
+        """Take over what was won or lost earlier today, before a restart.
+
+        Without it every restart handed out a fresh daily loss limit.
+        """
+        self._roll_daily_pnl()
+        self._daily_pnl = realized_today
 
     def update_peak_equity(self, current_equity: float) -> None:
         """Update the peak equity high-water mark."""

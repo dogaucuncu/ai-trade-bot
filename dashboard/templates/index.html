@@ -44,6 +44,10 @@
             <svg aria-hidden="true"><use href="#i-alert"/></svg><span class="label-lg">Close all</span>
             <span class="visually-hidden">Emergency stop: close all positions</span>
         </button>
+        <button class="btn" id="clearBtn" type="button" hidden>
+            <svg aria-hidden="true"><use href="#i-check"/></svg><span class="label-lg">Clear emergency</span>
+            <span class="visually-hidden">Clear the emergency: allow new entries again</span>
+        </button>
         <button class="btn btn-icon theme-toggle" id="themeBtn" type="button">
             <span class="to-dark"><svg aria-hidden="true"><use href="#i-moon"/></svg><span class="visually-hidden">Switch to dark theme</span></span>
             <span class="to-light"><svg aria-hidden="true"><use href="#i-sun"/></svg><span class="visually-hidden">Switch to light theme</span></span>
@@ -142,10 +146,19 @@
 
     <dialog id="emergencyDialog" aria-labelledby="emTitle">
         <h2 id="emTitle">Close every open position?</h2>
-        <p>The circuit breaker switches to emergency mode and the bot sells all open positions at market price on its next tick. New entries stay blocked.</p>
+        <p>The circuit breaker switches to emergency mode and the bot sells all open positions at market price now, even if it is stopped. New entries stay blocked until you clear the emergency.</p>
         <div class="actions">
             <button class="btn" type="button" id="emCancel">Keep positions</button>
             <button class="btn btn-danger" type="button" id="emConfirm">Close all positions</button>
+        </div>
+    </dialog>
+
+    <dialog id="clearDialog" aria-labelledby="clTitle">
+        <h2 id="clTitle">Allow new positions again?</h2>
+        <p>Do this only after you know why the emergency started. The 15% drawdown limit then counts from today's balance. Today's loss still counts towards the daily limit.</p>
+        <div class="actions">
+            <button class="btn" type="button" id="clCancel">Stay in emergency</button>
+            <button class="btn btn-primary" type="button" id="clConfirm">Clear emergency</button>
         </div>
     </dialog>
 </body>

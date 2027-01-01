@@ -342,10 +342,13 @@ def test_superseded_loop_stops_and_leaves_new_run_alive():
     async def go():
         old = asyncio.create_task(eng.run())
         await asyncio.sleep(0.01)                 # old loop is inside its tick
-        await eng.shutdown()                      # dashboard Stop
-        new = asyncio.create_task(eng.run())      # dashboard Start
-        await asyncio.wait_for(old, timeout=2)    # old loop must finish on its own
-        alive = eng._running and not new.done()
+        stop = asyncio.create_task(eng.shutdown())  # dashboard Stop, waits for that tick
+        await asyncio.sleep(0)
+        new = asyncio.create_task(eng.run())      # dashboard Start in the meantime
+        # The old loop must finish on its own, and Stop must not close the
+        # connections the new run is already using.
+        await asyncio.wait_for(asyncio.gather(old, stop), timeout=2)
+        alive = eng._running and not new.done() and not eng._closed
         eng._shutdown_event.set()
         await asyncio.wait_for(new, timeout=2)
         return alive

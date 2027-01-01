@@ -143,19 +143,21 @@ async function refreshMarket() {
 
 function setRunning(running, breaker) {
   const dot = $("runDot");
-  const emergency = breaker && breaker !== "NORMAL";
-  dot.dataset.on = String(Boolean(running) && !emergency);
-  dot.dataset.warn = String(Boolean(emergency));
-  $("runText").textContent = emergency
+  const paused = breaker && breaker !== "NORMAL";
+  dot.dataset.on = String(Boolean(running) && !paused);
+  dot.dataset.warn = String(Boolean(paused));
+  $("runText").textContent = paused
     ? `Breaker: ${breaker.toLowerCase().replace("_", " ")}`
     : running ? "Running" : "Stopped";
   $("startBtn").disabled = Boolean(running);
   $("stopBtn").disabled = !running;
+  $("clearBtn").hidden = breaker !== "EMERGENCY";
 }
 
 function setMode(mode) {
   const live = mode === "live";
   $("modePill").textContent = live ? "Live" : "Paper";
+  $("equityLabel").textContent = live ? "Live equity" : "Paper equity";
   $("modePill").dataset.tone = live ? "loss" : "warn";
 }
 
@@ -273,24 +275,33 @@ async function refreshRegime() {
 
 // ------------------------------------------------------------------ controls
 
-async function control(path, okTitle, okLevel) {
+async function control(path, okTitle, okLevel, failTitle = "Nothing changed", failLevel = "info") {
   try {
     const r = await fetch(path, { method: "POST", headers: { "X-Dashboard-Token": TOKEN } });
     const d = await r.json();
-    toast(d.success ? okTitle : "Nothing changed", d.message || d.detail || "", d.success ? okLevel : "info");
+    if (d.success) toast(okTitle, d.message, okLevel);
+    else if (!r.ok) toast("The bot refused", d.detail === "Invalid or missing dashboard token" ? "Reload this page and try again." : String(d.detail || r.status), "error");
+    else toast(failTitle, d.message, failLevel);
   } catch {
     toast("Can't reach the bot", "The dashboard server did not answer. Check that main.py is still running.", "error");
   }
 }
 $("startBtn").addEventListener("click", () => control("/api/bot/start", "Bot started", "success"));
 $("stopBtn").addEventListener("click", () => control("/api/bot/stop", "Bot stopped", "warning"));
-const dlg = $("emergencyDialog");
-$("emergencyBtn").addEventListener("click", () => dlg.showModal());
-$("emCancel").addEventListener("click", () => dlg.close());
-$("emConfirm").addEventListener("click", async () => {
-  dlg.close();
-  await control("/api/bot/emergency-stop", "Closing all positions", "error");
-});
+function confirmFirst(openId, dialogId, cancelId, confirmId, action) {
+  const dialog = $(dialogId);
+  $(openId).addEventListener("click", () => dialog.showModal());
+  $(cancelId).addEventListener("click", () => dialog.close());
+  $(confirmId).addEventListener("click", async () => {
+    dialog.close();
+    await action();
+    await Promise.all([refreshAccount(), refreshPositions(), refreshTrades()]);
+  });
+}
+confirmFirst("emergencyBtn", "emergencyDialog", "emCancel", "emConfirm", () =>
+  control("/api/bot/emergency-stop", "All positions closed", "warning", "Positions are still open", "error"));
+confirmFirst("clearBtn", "clearDialog", "clCancel", "clConfirm", () =>
+  control("/api/bot/clear-emergency", "Emergency cleared", "success", "Emergency not cleared", "error"));
 
 // ------------------------------------------------------------------ live updates
 

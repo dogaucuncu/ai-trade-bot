@@ -153,6 +153,7 @@ async def _async_main(settings) -> None:  # noqa: ANN001
         long_only=settings.long_only,
         reentry_cooldown_min=settings.reentry_cooldown_min,
         risk_config=RiskConfig.from_settings(settings.risk),
+        market_data_url=settings.binance_api_url,
     )
     engine.attach_regime_gate(_build_regime_gate(settings, engine))
     await engine.initialize()
@@ -172,12 +173,10 @@ async def _async_main(settings) -> None:  # noqa: ANN001
     server = uvicorn.Server(config)
     
     try:
-        # Run both the bot engine and the dashboard API server concurrently
-        await asyncio.gather(
-            engine.run(),
-            server.serve(),
-            dashboard_state.start_broadcast_loop()
-        )
+        # Run both the bot engine and the dashboard API server concurrently.
+        # Only things that end on Ctrl+C belong here. (The dashboard starts its
+        # own status broadcast; listed here too, that loop kept the program alive.)
+        await asyncio.gather(engine.run(), server.serve())
     except asyncio.CancelledError:
         pass
     finally:

@@ -40,7 +40,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from backtest.metrics import expectancy, max_drawdown, profit_factor, win_rate  # noqa: E402
+from backtest.metrics import expectancy, profit_factor, win_rate  # noqa: E402
 from config.settings import settings  # noqa: E402
 
 
@@ -462,13 +462,14 @@ async def api_chart_data(symbol: str = "DOGE/USDT", timeframe: str = "1h", limit
 
 
 async def _fetch_db_trades(limit: int = 200) -> list[dict[str, Any]]:
-    """Recent trades from the engine's DB (the source of truth; survives
-    restarts). ``side`` is also exposed as ``action`` for the frontend."""
+    """Recent trades of the current mode from the engine's DB (the source of
+    truth; survives restarts). ``side`` is also exposed as ``action`` for the
+    frontend."""
     storage = getattr(state.engine, "storage", None)
     if storage is None:
         return []
     try:
-        rows = await storage.get_trades(limit=limit)
+        rows = await storage.get_trades(limit=limit, mode=settings.trading_mode)
     except Exception:
         logger.exception("[dashboard] DB trade fetch failed")
         return []
@@ -481,16 +482,23 @@ async def api_trades() -> list[dict[str, Any]]:
     return await _fetch_db_trades(limit=50)
 
 
-async def _fetch_db_equity_curve(limit: int = 2000) -> list[dict[str, Any]]:
-    """The most recent equity snapshots from the engine's DB."""
+async def _fetch_db_equity(limit: int = 2000) -> tuple[list[dict[str, Any]], float]:
+    """``(curve, max_drawdown)`` of the current mode from the engine's DB.
+
+    The curve is what the chart draws: the most recent *limit* snapshots (one a
+    minute). The drawdown is measured over every snapshot ever taken.
+    """
     storage = getattr(state.engine, "storage", None)
     if storage is None:
-        return []
+        return [], 0.0
     try:
-        return await storage.get_equity_curve(limit=limit)
+        return (
+            await storage.get_equity_curve(mode=settings.trading_mode, limit=limit),
+            await storage.get_max_drawdown(mode=settings.trading_mode),
+        )
     except Exception:
         logger.exception("[dashboard] DB equity fetch failed")
-        return []
+        return [], 0.0
 
 
 @app.get("/api/performance")
@@ -501,11 +509,8 @@ async def api_performance() -> dict[str, Any]:
     ``paper_report.py`` (only trades booked in the current mode), so the
     dashboard and the report can never disagree.
     """
-    trades = [
-        t for t in await _fetch_db_trades(limit=100_000)
-        if t.get("mode") == settings.trading_mode
-    ]
-    equity_curve = await _fetch_db_equity_curve()
+    trades = await _fetch_db_trades(limit=100_000)
+    equity_curve, drawdown = await _fetch_db_equity()
     pnls = [t["pnl"] for t in trades]
     wins = [x for x in pnls if x > 0]
     losses = [x for x in pnls if x < 0]
@@ -521,10 +526,9 @@ async def api_performance() -> dict[str, Any]:
         st["win_rate"] = round(st["wins"] / st["trades"] * 100, 1)
         st["pnl"] = round(st["pnl"], 4)
 
-    equity = [p.get("equity", p.get("balance", 0.0)) for p in equity_curve]
     return {
         "expectancy": round(expectancy(pnls), 4),
-        "max_drawdown_pct": round(max_drawdown(equity) * 100, 2) if len(equity) > 1 else 0.0,
+        "max_drawdown_pct": round(drawdown * 100, 2),
         "total_trades": len(pnls),
         "winning_trades": len(wins),
         "losing_trades": len(losses),
@@ -595,13 +599,15 @@ async def api_bot_stop(_: None = Depends(require_token)) -> dict[str, Any]:
 
 @app.post("/api/bot/emergency-stop")
 async def api_emergency_stop(_: None = Depends(require_token)) -> dict[str, Any]:
-    """Trigger the circuit breaker — close all positions immediately."""
+    """Block new entries and close all positions now, also while the bot is stopped.
+
+    Answers when the sales are done and succeeds only if nothing is left open.
+    """
     engine = state.engine
     if engine is None:
         return {"success": False, "message": "No engine attached to dashboard"}
 
-    engine.circuit_breaker.trigger_emergency_stop(reason="Dashboard emergency stop")
-
+    logger.critical("[dashboard] EMERGENCY STOP triggered via API")
     await ws_manager.broadcast({
         "type": "notification",
         "title": "🚨 EMERGENCY STOP",
@@ -609,8 +615,36 @@ async def api_emergency_stop(_: None = Depends(require_token)) -> dict[str, Any]
         "level": "error",
     })
 
-    logger.critical("[dashboard] EMERGENCY STOP triggered via API")
-    return {"success": True, "message": "Emergency stop triggered"}
+    still_open = await engine.emergency_close("Dashboard emergency stop")
+    if still_open:
+        retry = (
+            "The bot tries again every minute."
+            if engine._running
+            else "The bot is stopped and will NOT try again: press the button once more."
+        )
+        return {
+            "success": False,
+            "message": f"Not sold: {', '.join(still_open)}. {retry} "
+                       "If it keeps failing, sell on the exchange yourself.",
+        }
+    return {"success": True, "message": "No position is open. New entries are blocked."}
+
+
+@app.post("/api/bot/clear-emergency")
+async def api_clear_emergency(_: None = Depends(require_token)) -> dict[str, Any]:
+    """End an EMERGENCY: the bot may open positions again."""
+    engine = state.engine
+    if engine is None:
+        return {"success": False, "message": "No engine attached to dashboard"}
+
+    problem = await engine.clear_emergency()
+    if problem:
+        return {"success": False, "message": problem}
+    logger.warning("[dashboard] Emergency cleared via API")
+    return {
+        "success": True,
+        "message": "New entries are allowed again. The drawdown limit starts from today's balance.",
+    }
 
 
 # =========================================================================
