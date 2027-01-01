@@ -70,7 +70,7 @@ async def build_report(db_url: str | None = None, initial_capital: float | None 
     try:
         curve = await storage.get_equity_curve()
         trades = await storage.get_trades(limit=1_000_000)
-        open_pos = await storage.get_open_positions()
+        open_pos = await storage.get_open_positions(mode=curve[-1]["mode"] if curve else None)
     finally:
         await storage.close()
 
