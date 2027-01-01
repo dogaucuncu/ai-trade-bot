@@ -23,7 +23,7 @@
  <a href="#kurulum">Kurulum</a> •
  <a href="#kullanım">Kullanım</a> •
  <a href="#stratejiler">Stratejiler</a> •
- <a href="#backtesting">Backtesting</a> •
+ <a href="#dürüst-backtesting--edge-durumu">Backtesting</a> •
  <a href="#katkıda-bulunma">Katkıda Bulunma</a>
 </p>
 
@@ -57,7 +57,7 @@
 - **Duygu Analizi & Haber Risk Kapısı** — Keyword-bazlı sentiment + Crypto Fear & Greed Index, ücretsiz/keyless haber kaynaklarıyla (RSS + Alpaca News) beslenir. Emir öncesi **muhafazakâr risk kapısı** olarak işler (kötü habere karşı işlem açmayı engeller). **Tamamen Claude/LLM'siz** — runtime'da token harcamaz. Varsayılan kapalı, opt-in (bkz. `.env`)
 
 ### Strateji Motoru (kanıt-temelli)
-- **Trend Breakout** (4h) — Donchian kopuşu + coin'in günlük trend filtresi + ATR iz süren stop, BTC rejim kapısıyla. **Tek aktif strateji (paper).** 2020–2026 walk-forward OOS PF 1.73 (208 işlem), seçimde kullanılmayan BTC/ETH'de PF 1.71 — bkz. [Dürüst Backtesting](#dürüst-backtesting--edge-durumu)
+- **Trend Breakout** (4h) — Donchian kopuşu + coin'in günlük trend filtresi + ATR iz süren stop, BTC rejim kapısıyla. **Tek aktif strateji (paper).** 2020–2026 walk-forward OOS PF 1.73 (208 işlem), seçimde kullanılmayan BTC/ETH'de PF 1.80 — bkz. [Dürüst Backtesting](#dürüst-backtesting--edge-durumu)
 - **VWAP Reversion / Mean Reversion** (15m) — **KAPALI**: 6+ yıllık, ücret+kayma dahil, long-only testte her yıl zarar (PF 0.66 / 0.64)
 - **ML Strategy** (15m) — **KAPALI**: diskteki modeller bayat, long-only hiç doğrulanmadı
 - **Breakout** (1h, hacim onaylı eski sürüm) — **KAPALI** (PF<1)
@@ -76,19 +76,19 @@
 - **Position Sizing** — Kelly Criterion bazlı optimal pozisyon boyutlandırma
 - **Risk Manager** — Günlük kayıp limiti, max drawdown, portföy maruziyeti + korelasyon alt-limitleri
 - **Trailing Stop** — Dinamik stop-loss güncelleme mekanizması
-- **Borsa-tarafı koruyucu stop** — Canlı modda giriş sonrası borsaya gerçek bir stop-loss emri bırakılır; bot çökse/bağlantı kopsa bile pozisyon korunur (restart'ta DB'den kurtarılıp kapanışta iptal edilir)
+- **Borsa-tarafı koruyucu stop** — Canlı modda giriş sonrası borsaya gerçek bir stop-loss emri bırakılır; bot çökse/bağlantı kopsa bile pozisyonu korur. Borsa emri kabul etmezse bildirim gider ve bot her dakika yeniden dener; o süre boyunca pozisyonu yalnız çalışan bot korur
 
 ### Çoklu Borsa Desteği
 - **Binance** — Kripto para çiftleri (SOL, AVAX, XRP, ADA, DOGE — `CRYPTO_SYMBOLS` ile yapılandırılabilir)
 - **Alpaca Markets** — ABD hisse senetleri (AAPL, MSFT, TSLA, NVDA, AMD, META) + fractional shares. **Hisse veri feed'i artık canlı** (IEX feed, ücretsiz plan) — piyasa-saatleri kontrolüyle yalnızca borsa açıkken işler
-- **Paper & Live Mode** — Testnet üzerinde paper trading veya gerçek hesapla canlı trading
+- **Paper & Live Mode** — Paper mod emir göndermez, gerçek piyasa fiyatlarıyla sanal hesap tutar. Live mod Binance testnet'ine veya gerçek hesaba emir gönderir
 - **TLS araya girme uyumu** — `truststore` ile OS sertifika mağazası kullanılır (kurumsal proxy/AV SSL inspection olan ağlarda HTTPS'i, doğrulamayı kapatmadan çözer)
 
 ### Gerçek Zamanlı Dashboard
 - **WebSocket** ile canlı veri akışı
 - **TradingView Charts** — Interaktif mum grafikleri
 - **Pozisyon & İşlem Takibi** — Açık pozisyonlar, trade geçmişi, sinyal monitörü
-- **Bot Kontrolleri** — Start / Stop / Emergency Stop butonları
+- **Bot Kontrolleri** — Start / Stop / Close all / Clear emergency butonları
 - **Performans İstatistikleri** — Win rate, Sharpe ratio, equity curve
 
 ### Bildirim Sistemi
@@ -221,12 +221,21 @@ AI-Trade-Bot/
 ├── logs/                       # Log dosyaları (git'e dahil DEĞİL)
 │
 ├── smoke_live.py               # Canlı veriyle bağlantı + strateji kontrolü (emir yok)
-├── test_trend_breakout.py      # Strateji = laboratuvar eşlik testi (ağsız)
-├── test_paper_accounting.py    # Paper muhasebe, rejim kapısı, motor testleri (ağsız)
-├── test_live_orders.py         # Canlı emir güvenliği: çift emir, başarısız kapanış (ağsız)
-├── test_live_balance.py        # Canlı bakiye ölçümü: alım zarar sayılmaz (ağsız)
-├── test_circuit_breaker_feed.py # Devre kesicinin piyasa verisiyle beslenmesi (ağsız)
-└── test_enhancements.py        # Haber/duygu kapısı ve eski strateji testleri (ağsız)
+│                               # Testler (hepsi ağsız):
+├── test_trend_breakout.py      # Strateji = laboratuvar eşlik testi
+├── test_paper_accounting.py    # Paper muhasebe, rejim kapısı, motor testleri
+├── test_live_orders.py         # Canlı emir güvenliği: çift emir, başarısız kapanış, komisyon
+├── test_live_stops.py          # Borsadaki stop emirleri: takip, yeniden koyma, sahipsiz emir
+├── test_live_balance.py        # Canlı bakiye ölçümü: alım zarar sayılmaz
+├── test_position_modes.py      # Paper ve canlı pozisyonlar karışmaz
+├── test_emergency.py           # Acil durdurma ve acil durumun kaldırılması
+├── test_trade_log.py           # Yeniden başlatınca korunan limitler, günlük özet, rapor
+├── test_missed_data.py         # Veri hatasında yeniden deneme, fiyat kaynağı
+├── test_circuit_breaker_feed.py # Devre kesicinin piyasa verisiyle beslenmesi
+├── test_dashboard_auth.py      # Panelin token ve origin kontrolü
+├── test_shutdown.py            # Ctrl+C programı kapatır
+├── test_ml_target.py           # ML modelinin öğrendiği hareket = tahmin ettiği hareket
+└── test_enhancements.py        # Haber/duygu kapısı ve eski strateji testleri
 ```
 
 ---
@@ -322,7 +331,7 @@ Tüm ayarlar `config/.env` dosyasından yüklenir. Önemli parametreler:
 |-----------|----------|
 | `BINANCE_API_KEY` | Binance API anahtarı |
 | `BINANCE_SECRET_KEY` | Binance gizli anahtar |
-| `BINANCE_TESTNET` | `true` = testnet (önerilen), `false` = gerçek hesap |
+| `BINANCE_TESTNET` | Yalnız `live` modda geçerli: `true` = testnet (önerilen), `false` = gerçek hesap |
 
 **Adımlar:**
 1. [binance.com](https://www.binance.com/en/register) adresinden hesap oluşturun
@@ -331,6 +340,11 @@ Tüm ayarlar `config/.env` dosyasından yüklenir. Önemli parametreler:
 4. **Gerçek hesap için:** Binance → Hesap → API Yönetimi → API Oluştur
 5. API izinlerinde sadece **"Spot Trading"** ve **"Read"** izinlerini açın
 6. **"Withdrawal"** iznini asla açmayın!
+
+> **Testnet'in sınırı:** Testnet açıkken emirler de fiyatlar da testnet'ten gelir; oradaki
+> fiyatlar gerçek piyasadan farklıdır. Binance testnet'i yaklaşık ayda bir sıfırlar. Strateji
+> 50 ve 200 günlük ortalamaya baktığı için geçmiş mum yetmezse bot orada alım yapmaz. Testnet
+> emirlerin çalıştığını denemek içindir; stratejiyi paper modda ölçün.
 
 #### Alpaca API Key Alma
 
@@ -386,9 +400,9 @@ yapmaz** (keyword + Fear&Greed + ücretsiz RSS/Alpaca News). Önce gözlem modun
 
 | Parametre | Değer | Açıklama |
 |-----------|-------|----------|
-| `max_risk_per_trade` | %2 | Trade başına max risk (~$1) |
+| `max_risk_per_trade` | %2 | Trade başına max risk (1.000 $ sermayede 20 $) |
 | `daily_loss_limit` | %3 | Günlük max kayıp |
-| `max_open_positions` | 3 | Eş zamanlı max pozisyon |
+| `max_open_positions` | 7 | Eş zamanlı max pozisyon (coin başına 1) |
 | `max_drawdown` | %15 | Maksimum drawdown (Emergency trigger) |
 | `max_portfolio_exposure` | %30 | Piyasaya max maruziyet |
 
@@ -414,13 +428,16 @@ python main.py --mode live
 > bot başlamayı reddeder. Bu, kazara canlıya geçişe karşı bilinçli bir güvenlik
 > kilididir. Paper modda veya testnet'te bu ayara gerek yoktur.
 
-Canlı modda emir güvenliği (`test_live_orders.py` denetler):
+Canlı modda emir güvenliği (`test_live_orders.py` ve `test_live_stops.py` denetler):
 
 - **Çift emir gitmez:** Borsadan yanıt gelmezse emir yeniden gönderilmez, önce kendi
   kimliğiyle sorulur; ancak borsa "yok" derse tekrar gönderilir.
 - **Kapanmayan pozisyon kapandı sayılmaz:** Satış onaylanmazsa pozisyon açık kalır,
   stop geri konur, bir kez bildirim gider ve bot her dakika yeniden dener.
-- **Borsadaki stop zaten tetiklendiyse** ikinci satış yapılmaz.
+- **Borsadaki stop emirleri her dakika sorulur.** Bot kapalıyken çalışmış olsa bile kapanış
+  gerçek fiyatıyla kaydedilir, ikinci satış yapılmaz. Kaybolan stop yeniden konur.
+- **Sahipsiz emir kalmaz:** Bot açılışta kendi koyduğu ama kaydında olmayan emirleri iptal
+  edip bildirir. Elle verdiğiniz emirlere dokunmaz.
 - **Alım zarar sayılmaz** (`test_live_balance.py`): Bakiye, hesaptaki USDT ile açık
   pozisyonların maliyetinin toplamıdır; %15 düşüş sınırı buna göre ölçülür.
 - `INITIAL_CAPITAL` hesaptaki tutara eşit olmalı: hesapta bunun %85'inden azı varsa bot
@@ -479,14 +496,14 @@ http://127.0.0.1:8000
 ### Trend Breakout (4h) — AKTİF (paper)
 - **Giriş:** Kapanmış 4h mum, önceki 55 mumun en yükseğinin üstünde kapanır **ve** coin'in bir önceki günlük kapanışı 50 günlük ortalamasının üstündedir. BTC'nin son günlük kapanışı 200 günlük ortalamasının altındaysa rejim kapısı (`REGIME_GATE=enforce`) yeni alımı engeller.
 - **Çıkış:** Başlangıç stopu 3×ATR, her 4h mumda 3,5×ATR iz süren stop (yalnız yukarı), kapanış 20 mumun en düşüğünün altına inerse çıkış. Sabit kâr hedefi yok.
-- **Evren ve boyut:** BTC, ETH, SOL, AVAX, XRP, ADA, DOGE; coin başına en fazla 1 pozisyon, toplam maruziyet %30 (7 × ~%4,3). 7 coinli portföy walk-forward OOS PF 1.75, en derin düşüş %8.5, yılda ~59 işlem.
-- **Durum:** Walk-forward OOS PF 1.73, 2023–2026 her yıl pozitif; 96 parametre kombinasyonunun %100'ünde PF>1; BTC/ETH (seçimde kullanılmadı) PF 1.71. `residual-edge-analyzer`: BTC ile düşük ilişki (R² 0.10) ama alfa henüz istatistiksel olarak anlamlı değil → kanıt paper ileri testinde aranıyor. Ayı rejiminde nakitte bekler; yılda ~40 işlem beklenir.
+- **Evren ve boyut:** BTC, ETH, SOL, AVAX, XRP, ADA, DOGE; coin başına en fazla 1 pozisyon, toplam maruziyet %30 (7 × ~%4,3). 7 coinli portföy (`validate_trend`, 5. adım): walk-forward OOS PF 1.75, en derin düşüş %8.5; sabit canlı ayarlarla yılda ~60 işlem. **Sonuç ölçüm penceresine duyarlı:** pencereler 7 ay önce başlatılınca PF 1.57, en derin düşüş %8.8 ve 2026 zararda.
+- **Durum:** Walk-forward OOS PF 1.73, 2023–2026 her yıl pozitif; 96 parametre kombinasyonunun %100'ünde PF>1; BTC/ETH (seçimde kullanılmadı) PF 1.80. `residual-edge-analyzer`: BTC ile düşük ilişki (R² 0.10) ama alfa henüz istatistiksel olarak anlamlı değil → kanıt paper ileri testinde aranıyor. Ayı rejiminde nakitte bekler.
 
 ### VWAP Reversion / Mean Reversion (15m) — KAPALI
 - 2020–2026, long-only, %0.1 ücret + %0.05 kayma: VWAP PF 0.66, Mean Reversion PF 0.64; **7 yılın hiçbirinde kârlı değil**. Trend/rejim filtreli, ATR stoplu 108 varyantın hiçbiri PF>1 değil. Eski "PF>1" ölçümleri kısa pencere + açığa satış + kaymasız hesaptan geliyordu.
 
 ### ML Strategy (15m) — KAPALI
-- Diskteki modeller güncel özellik setiyle uyumsuz (bayat) ve long-only/ücretli testte hiç doğrulanmadı.
+- Diskteki modeller güncel özellik setiyle ve eğitim hedefiyle uyumsuz (bayat) ve long-only/ücretli testte hiç doğrulanmadı. Açmadan önce yeniden eğitin: `python train_model.py`
 
 ### Breakout (1h) — varsayılan KAPALI
 - Donchian kanal kopuşu + hacim onayı, ATR-tabanlı stop. **Tüm coinlerde PF<1 (0.73–0.91)** → edge yok.
@@ -562,11 +579,18 @@ NORMAL ──→ CAUTIOUS ──→ HALTED ──→ EMERGENCY
 | `NORMAL` | — | Tüm işlemler aktif |
 | `CAUTIOUS` | Flash crash (herhangi bir coin'de >%5 / 1dk), stale data (son 1dk mumu kapanalı >30s) | Yeni giriş duraklatılır |
 | `HALTED` | Günlük kayıp limiti, API bağlantı kopması (fiyat akışı ya da canlı modda bakiye isteği yanıtsız) | Yeni giriş durdurulur |
-| `EMERGENCY` | Max drawdown (%15) aşılması | Tüm pozisyonlar kapatılır |
+| `EMERGENCY` | Max drawdown (%15) aşılması ya da paneldeki **Close all** | Tüm pozisyonlar kapatılır, yeni giriş yapılmaz |
 
 `CAUTIOUS` ve `HALTED` yalnız yeni girişi durdurur: açık pozisyonların stop-loss,
 take-profit ve strateji çıkışları her dakika izlenmeye devam eder. Durum her
 dakika yeniden hesaplanır; tetikleyen koşul bitince girişler kendiliğinden açılır.
+
+`EMERGENCY` kendiliğinden bitmez: bildirim bir kez gider, paneldeki **Clear emergency**
+düğmesi kaldırır. Düşüş sınırı o andan sonra o günkü bakiyeden ölçülür. **Close all** bot
+durdurulmuşken de satar ve satılamayan pozisyon kalırsa bunu söyler.
+
+Günün zararı ve en yüksek bakiye açılışta veritabanından hesaplanır: botu yeniden başlatmak
+günlük kayıp limitini ve %15 düşüş sınırını sıfırlamaz.
 
 ### Position Sizing (Kelly Criterion)
 ```python
@@ -588,11 +612,11 @@ Dashboard `http://127.0.0.1:8000` adresinde çalışır ve şunları sunar:
 - **İşlem Geçmişi** — Tüm kapatılmış işlemler
 - **Strateji Sinyalleri** — Son alınan sinyaller ve güven skorları
 - **Performans Metrikleri** — Win rate, Sharpe ratio, profit factor
-- **Bot Kontrolleri** — Start, Stop, Emergency Stop
+- **Bot Kontrolleri** — Start, Stop, Close all (acil durdurma), Clear emergency
 - **WebSocket** — 2 saniyelik canlı güncelleme döngüsü
 
 > **Güvenlik:** Dashboard yalnızca `127.0.0.1` üzerinde dinler. Durum değiştiren
-> uçlar (start/stop/emergency-stop) `DASHBOARD_TOKEN` ister; token sayfaya
+> uçlar (start/stop/emergency-stop/clear-emergency) `DASHBOARD_TOKEN` ister; token sayfaya
 > gömüldüğü için yerel arayüz çalışır, ancak başka sitelerden (CSRF) çağrılamaz.
 > CORS kendi origin'iyle sınırlı, `TrustedHostMiddleware` ile yanlış Host
 > başlıkları (DNS-rebinding) reddedilir ve WebSocket Origin kontrolü yapılır.
@@ -634,7 +658,9 @@ Araçlar: `backtest/edge_lab.py` (sinyal kapanmış mumda, giriş sonraki mumun 
 | vwap_reversion (15m, eski kurallar) | 20 390 | 0.66 | 0.41 | 0/7 |
 | mean reversion v2 (108 varyant) | — | hiçbiri > 1 | — | — |
 | **trend_breakout 4h — walk-forward OOS** | 208 | **1.73** | — | 4/4 |
-| trend_breakout 4h — BTC+ETH (evren dışı) | 144 | 1.71 | — | 5/6 |
+| trend_breakout 4h — BTC+ETH (evren dışı) | 132 | 1.80 | — | 5/6 |
+| trend_breakout 4h — 7 coin, walk-forward OOS | 315 | 1.75 | — | 4/4 |
+| trend_breakout 4h — 7 coin, pencereler 7 ay önce | 279 | 1.57 | — | 3/4 |
 
 > Aşağıdaki tablolar 2026-06 ölçümleridir; kısa pencere ve açığa satış içerdikleri için **geçersiz** sayılır, tarihçe olarak duruyor.
 
@@ -679,7 +705,8 @@ Dashboard REST API endpoints:
 | `GET` | `/api/chart_data?symbol=DOGE/USDT&timeframe=1h` | OHLCV grafik verisi (symbol/timeframe yapılandırılmış evrenle sınırlı) |
 | `POST` | `/api/bot/start` | Botu başlat — `X-Dashboard-Token` gerekir |
 | `POST` | `/api/bot/stop` | Botu durdur — `X-Dashboard-Token` gerekir |
-| `POST` | `/api/bot/emergency-stop` | Acil durdurma (tüm pozisyonları kapat) — `X-Dashboard-Token` gerekir |
+| `POST` | `/api/bot/emergency-stop` | Acil durdurma: tüm pozisyonları hemen kapatır; satılamayan kalırsa `success: false` — `X-Dashboard-Token` gerekir |
+| `POST` | `/api/bot/clear-emergency` | Acil durumu kaldır — `X-Dashboard-Token` gerekir |
 | `WS` | `/ws` | WebSocket canlı veri akışı (Origin kontrollü) |
 
 > **Not:** `POST` kontrol uçları `DASHBOARD_TOKEN` ile korunur (`X-Dashboard-Token`
@@ -690,7 +717,7 @@ Dashboard REST API endpoints:
 ## Testler
 
 ```bash
-# Tüm birim testleri (ağsız, ~6 sn)
+# Tüm birim testleri (ağsız, ~15 sn)
 venv/Scripts/python.exe -m pytest -q
 
 # Canlı veriyle bağlantı ve strateji kontrolü (emir göndermez)

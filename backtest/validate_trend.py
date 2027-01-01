@@ -13,6 +13,11 @@ Checks (decision rule fixed in the plan BEFORE looking at these results):
    replayed in time order with that cap and 10 % of equity per position.
 4. Residual edge: the walk-forward OOS portfolio's daily returns are exported
    with buy-and-hold baselines for ``residual-edge-analyzer``.
+5. What the bot really trades: every coin in ``config/settings.py`` and its
+   exposure per coin. The walk-forward is repeated with windows that start
+   earlier, to show how much the result depends on that choice.
+
+Needs the candles of all those coins (``python -m backtest.fetch_history``).
 
 Usage::
 
@@ -34,6 +39,7 @@ if str(_ROOT) not in sys.path:
 
 from backtest import edge_lab as lab  # noqa: E402
 from backtest.fetch_history import load_cached  # noqa: E402
+from config.settings import BinanceSettings, RiskSettings  # noqa: E402
 
 OUT = _ROOT / "backtest" / "results"
 # Middle of the plateau (every grid combo had PF > 1); chosen before this run.
@@ -91,6 +97,31 @@ def daily_mtm_returns(taken: list[dict], fraction: float = FRACTION) -> pd.Serie
     return equity.pct_change().fillna(pnl.iloc[0]).rename("strategy_return")
 
 
+def live_portfolio() -> dict:
+    """Step 5: the coins and the exposure of ``config/settings.py``."""
+    coins = [*lab.COINS, *(c for c in BinanceSettings().default_pairs if c not in lab.COINS)]
+    risk = RiskSettings()
+    cap = risk.max_crypto_positions
+    fraction = risk.max_portfolio_exposure / cap
+
+    def measure(trades: list[dict]) -> dict:
+        p = portfolio(trades, cap, fraction)
+        days = (max(t["exit_time"] for t in trades) - min(t["entry_time"] for t in trades)).days
+        return {**{k: v for k, v in p.items() if k != "taken"},
+                "trades_per_year": round(p["trades"] / days * 365.25, 1)}
+
+    grid = lab.GRIDS["trend_breakout"][1]
+    return {
+        "coins": coins, "max_concurrent": cap, "fraction": round(fraction, 4),
+        "fixed_params_full_period": measure(lab.run("trend_breakout", TF, PARAMS, coins)[1]),
+        # lab.walk_forward starts its windows at the first coin's first candle: SOL's
+        # (August 2020, as in 3b), or with the list reversed January 2020.
+        "walk_forward": measure(lab.walk_forward("trend_breakout", TF, grid, coins)["oos_trades"]),
+        "walk_forward_earlier_windows": measure(
+            lab.walk_forward("trend_breakout", TF, grid, coins[::-1])["oos_trades"]),
+    }
+
+
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     report: dict = {"params": PARAMS, "timeframe": TF, "fraction": FRACTION,
@@ -128,7 +159,7 @@ def main() -> None:
     btc = daily_closes("BTC/USDT").pct_change().rename("btc_return")
     ew = pd.concat([daily_closes(s).pct_change() for s in lab.COINS], axis=1).mean(axis=1).rename(
         "equal_weight_return")
-    btc_d = load_cached("BTC/USDT", "1d")["close"]
+    btc_d = daily_closes("BTC/USDT")
     trend = (btc_d > btc_d.rolling(200).mean()).shift(1)
     regime = trend.reindex(strat.index.floor("D")).map({True: "btc_uptrend", False: "btc_downtrend"})
     df = pd.concat([strat, btc, ew], axis=1).loc[strat.index].dropna()
@@ -157,6 +188,14 @@ def main() -> None:
     }
     (OUT / "trend_residual_config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     print(f"[4] residual-edge input: {csv} ({len(df)} days)")
+
+    live = report["live_portfolio"] = live_portfolio()
+    print(f"[5] The bot's {len(live['coins'])} coins, {live['fraction']:.1%}/pos:")
+    for name in ("fixed_params_full_period", "walk_forward", "walk_forward_earlier_windows"):
+        p = live[name]
+        print(f"    {name}: tr={p['trades']} ({p['trades_per_year']}/yr) PF={p['pf']} "
+              f"growth={p['growth_pct']}% maxDD={p['max_dd_pct']}% yrs+={p['years_pos']} "
+              f"by_year={p['by_year']}")
 
     (OUT / "validate_trend.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     print(f"Report: {OUT / 'validate_trend.json'}")

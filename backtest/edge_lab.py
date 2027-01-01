@@ -296,18 +296,23 @@ def _slice_plan(plan: Plan, m: np.ndarray) -> Plan:
                 plan.trail_atr, None if plan.atr is None else plan.atr[m])
 
 
-def _load(symbol: str, tf: str) -> tuple[pd.DataFrame, dict]:
+def _candles(symbol: str) -> pd.DataFrame:
     raw = load_cached(symbol, "15m")
     if raw.empty:
         raise SystemExit(f"No cached data for {symbol}; run backtest.fetch_history first")
+    return raw
+
+
+def _load(symbol: str, tf: str) -> tuple[pd.DataFrame, dict]:
+    raw = _candles(symbol)
     df = resample(raw, tf)
-    btc_d = load_cached("BTC/USDT", "1d")
-    coin_d = load_cached(symbol, "1d")
-    ctx = {
-        "regime": daily_regime(btc_d, df.index) if not btc_d.empty else pd.Series(True, index=df.index),
-        "coin_trend": coin_daily_trend(coin_d, df.index) if not coin_d.empty else pd.Series(True, index=df.index),
+    # Daily candles are built from the same file. They used to be read from files of
+    # their own, which fetch_history does not download unless asked to, and without
+    # them both filters were switched off without a word.
+    return df, {
+        "regime": daily_regime(resample(_candles("BTC/USDT"), "1D"), df.index),
+        "coin_trend": coin_daily_trend(resample(raw, "1D"), df.index),
     }
-    return df, ctx
 
 
 def run(strategy: str, tf: str, params: dict, coins: list[str], cost_mult: float = 1.0,
