@@ -105,6 +105,9 @@ class OpenPosition(Base):
     # needed after a restart for net P&L and for evaluating exits correctly.
     fees_paid: float = Column(Float, nullable=True, default=0.0)
     timeframe: str = Column(String(8), nullable=True, default="15m")
+    # paper | live. Both modes share this file: without the mode a live run took
+    # over simulated positions and sold coins the bot had never bought.
+    mode: str = Column(String(10), nullable=True)
 
     def __repr__(self) -> str:
         return (
@@ -180,6 +183,28 @@ class Storage:
             if name not in cols:
                 conn.execute(text(f"ALTER TABLE open_positions ADD COLUMN {name} {ddl}"))
                 logger.info("[storage] Migrated: added open_positions.{}", name)
+        if "mode" not in cols:
+            conn.execute(text("ALTER TABLE open_positions ADD COLUMN mode VARCHAR(10)"))
+            # Which mode opened the rows that are already there? Only a live
+            # position has a stop order on the exchange; otherwise the equity
+            # snapshot written at the end of the same tick tells it. Without any
+            # evidence the row counts as paper: it must never sell real coins.
+            conn.execute(text("""
+                UPDATE open_positions SET mode = CASE
+                    WHEN stop_order_id IS NOT NULL THEN 'live'
+                    ELSE COALESCE((
+                        SELECT s.mode FROM equity_snapshots AS s
+                        WHERE s.timestamp >= open_positions.entry_time
+                        ORDER BY s.timestamp LIMIT 1
+                    ), 'paper')
+                END
+            """))
+            for pid, symbol, mode in conn.execute(
+                text("SELECT position_id, symbol, mode FROM open_positions")
+            ):
+                logger.warning(
+                    "[storage] Migrated: open position {} ({}) counts as {}", pid, symbol, mode
+                )
 
     async def close(self) -> None:
         """Dispose of the engine connection pool."""
@@ -335,6 +360,7 @@ class Storage:
         stop_loss: float,
         take_profit: float,
         entry_time: dt.datetime,
+        mode: str,
         strategy: str = "manual",
         value_usd: float = 0.0,
         stop_order_id: str | None = None,
@@ -362,6 +388,7 @@ class Storage:
                     stop_order_id=stop_order_id,
                     fees_paid=fees_paid,
                     timeframe=timeframe,
+                    mode=mode,
                 )
             )
             await session.commit()
@@ -376,10 +403,16 @@ class Storage:
             await session.commit()
         logger.debug("Open position {} removed", position_id)
 
-    async def get_open_positions(self) -> list[dict]:
-        """Return all persisted open positions (for restart recovery)."""
+    async def get_open_positions(self, mode: str | None = None) -> list[dict]:
+        """Return persisted open positions (for restart recovery).
+
+        With *mode* (``paper`` | ``live``) only the positions of that account.
+        """
+        stmt = select(OpenPosition)
+        if mode is not None:
+            stmt = stmt.where(OpenPosition.mode == mode)
         async with self._session_factory() as session:
-            result = await session.execute(select(OpenPosition))
+            result = await session.execute(stmt)
             rows: Sequence[OpenPosition] = result.scalars().all()
 
         return [
@@ -397,6 +430,7 @@ class Storage:
                 "stop_order_id": r.stop_order_id,
                 "fees_paid": r.fees_paid or 0.0,
                 "timeframe": r.timeframe or "15m",
+                "mode": r.mode,
             }
             for r in rows
         ]

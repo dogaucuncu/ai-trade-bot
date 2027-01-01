@@ -1561,6 +1561,7 @@ class BotEngine:
                 stop_order_id=position.stop_order_id,
                 fees_paid=position.fees_paid,
                 timeframe=position.timeframe,
+                mode=self._mode,
             )
         except Exception:
             logger.exception(
@@ -1614,11 +1615,14 @@ class BotEngine:
             logger.exception("[engine] Failed to record equity snapshot")
 
     async def _recover_positions(self) -> None:
-        """Reload open positions persisted by a previous run (restart recovery)."""
+        """Reload open positions persisted by a previous run (restart recovery).
+
+        Only positions of this run's own mode: paper and live share the database.
+        """
         if self.storage is None:
             return
         try:
-            rows = await self.storage.get_open_positions()
+            rows = await self.storage.get_open_positions(mode=self._mode)
         except Exception:
             logger.exception("[engine] Failed to load persisted positions")
             return
@@ -1663,6 +1667,23 @@ class BotEngine:
             logger.info(
                 "[engine] Recovered {} open position(s) from storage",
                 len(self._positions),
+            )
+        if self.dry_run:
+            await self._warn_about_live_positions()
+
+    async def _warn_about_live_positions(self) -> None:
+        """A paper run does not watch real positions: the owner must know."""
+        try:
+            live = await self.storage.get_open_positions(mode="live")
+        except Exception:
+            logger.exception("[engine] Could not look for live positions")
+            return
+        if live:
+            await self._alert(
+                f"Bot sanal (paper) modda başladı ama canlı moddan kalan "
+                f"{len(live)} gerçek pozisyon var: "
+                f"{', '.join(sorted(r['symbol'] for r in live))}. Bot bunları takip "
+                f"ETMİYOR; yalnız borsadaki stop emri koruyor. Borsa hesabını kontrol edin."
             )
 
     # ---------------------------------------------------------- shutdown
