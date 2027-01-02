@@ -334,8 +334,6 @@ class OrderManager:
         """Return all orders that are still active."""
         return [o for o in self._orders.values() if o.is_active]
 
-    # --------------------------------------------------- trailing stop update
-
     # -------------------------------------------------------------- summary
 
     @property

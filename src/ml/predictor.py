@@ -445,7 +445,3 @@ class PredictionService:
                 "Failed to load model for {}:{} — {}", symbol, timeframe, exc
             )
             return None
-
-    # ------------------------------------------------------------------
-    # Cache management
-    # ------------------------------------------------------------------
