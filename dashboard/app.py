@@ -146,6 +146,7 @@ class DashboardState:
         self.engine: Any = None
         self.start_time: datetime = datetime.now(timezone.utc)
         self._broadcast_task: asyncio.Task[None] | None = None
+        self.engine_tasks: set[asyncio.Task[None]] = set()
 
     def attach_engine(self, engine: Any) -> None:
         """Attach a live :class:`BotEngine` instance."""
@@ -559,8 +560,11 @@ async def api_bot_start(_: None = Depends(require_token)) -> dict[str, Any]:
     if engine._running:
         return {"success": False, "message": "Bot is already running"}
 
-    # Launch the engine in a background task
-    asyncio.create_task(engine.run())
+    # Launch the engine in a background task. Keep hold of it: asyncio itself does
+    # not, and a task nobody refers to can be garbage-collected while it runs.
+    task = asyncio.create_task(engine.run())
+    state.engine_tasks.add(task)
+    task.add_done_callback(state.engine_tasks.discard)
     state.start_time = datetime.now(timezone.utc)
 
     await ws_manager.broadcast({
@@ -693,8 +697,3 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     except Exception:
         ws_manager.disconnect(ws)
         logger.exception("[ws] WebSocket error")
-
-
-# =========================================================================
-# Startup helper — attach engine and run uvicorn
-# =========================================================================

@@ -10,6 +10,7 @@ Usage::
     python main.py                   # paper mode, default verbosity
     python main.py --mode live       # live mode (requires real keys)
     python main.py -v                # verbose / DEBUG logging
+    python main.py --open            # show the dashboard in the browser once it is ready
 """
 
 from __future__ import annotations
@@ -17,6 +18,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+import threading
+import time
+import webbrowser
 from pathlib import Path
 
 # Ensure the project root is on sys.path so relative imports resolve
@@ -41,6 +45,11 @@ def _parse_args() -> argparse.Namespace:
         "--verbose",
         action="store_true",
         help="Enable DEBUG-level logging",
+    )
+    parser.add_argument(
+        "--open",
+        action="store_true",
+        help="Open the dashboard in the browser once it is ready",
     )
     return parser.parse_args()
 
@@ -113,7 +122,17 @@ def _verify_imports() -> bool:
     return all_ok
 
 
-async def _async_main(settings) -> None:  # noqa: ANN001
+def _open_when_ready(server, settings) -> None:  # noqa: ANN001
+    """Show the dashboard in the browser as soon as *server* answers."""
+    while not server.started:
+        time.sleep(0.1)
+    host = settings.dashboard_host
+    if host == "0.0.0.0":  # listens everywhere, but is no address to go to
+        host = "127.0.0.1"
+    webbrowser.open(f"http://{host}:{settings.dashboard_port}")
+
+
+async def _async_main(settings, open_dashboard: bool = False) -> None:  # noqa: ANN001
     """Async bootstrap: initialise DB, verify connectivity."""
     from loguru import logger
     from src.data.storage import Storage
@@ -171,7 +190,10 @@ async def _async_main(settings) -> None:  # noqa: ANN001
         log_level="warning"
     )
     server = uvicorn.Server(config)
-    
+    if open_dashboard:
+        # A daemon thread cannot keep the program alive if the server never starts.
+        threading.Thread(target=_open_when_ready, args=(server, settings), daemon=True).start()
+
     try:
         # Run both the bot engine and the dashboard API server concurrently.
         # Only things that end on Ctrl+C belong here. (The dashboard starts its
@@ -262,7 +284,7 @@ def main() -> None:
 
     # ── Run async bootstrap ─────────────────────────────────────────
     try:
-        asyncio.run(_async_main(settings))
+        asyncio.run(_async_main(settings, open_dashboard=args.open))
     except KeyboardInterrupt:
         logger.info("Shutdown requested — bye! 👋")
 

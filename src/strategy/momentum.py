@@ -253,31 +253,18 @@ class MomentumStrategy(BaseStrategy):
 
         return False
 
-    def calc_trailing_stop(
-        self, df: pd.DataFrame, position: Position
-    ) -> float:
-        """Compute an ATR-based trailing stop for an open position.
+    def update_stop(self, df: pd.DataFrame, position: Position) -> float:
+        """ATR-based trailing stop on closed bars; only ever moves towards the price.
 
-        For longs the stop trails below the highest close since entry.
-        For shorts the stop trails above the lowest close since entry.
-
-        Returns
-        -------
-        float
-            New stop-loss price.
+        For longs the stop trails below the highest close since entry, for shorts
+        above the lowest.
         """
-        atr = self.calc_atr(df, self.config["atr_period"])
-        cur_atr = float(atr.iloc[-1])
-
-        # Filter bars after entry
-        mask = df["timestamp"] >= position.entry_time
-        relevant = df.loc[mask, "close"] if mask.any() else df["close"]
+        atr = float(self.calc_atr(df, self.config["atr_period"]).iloc[-1])
+        distance = self.config["atr_multiplier"] * atr
+        closes = df.loc[df["timestamp"] >= position.entry_time, "close"]
+        if closes.empty:  # only the bar in which the position was opened has closed
+            closes = df["close"].iloc[-1:]
 
         if position.side == TradeAction.BUY:
-            highest = float(relevant.max())
-            new_stop = highest - self.config["atr_multiplier"] * cur_atr
-            return max(new_stop, position.stop_loss)  # only move up
-        else:
-            lowest = float(relevant.min())
-            new_stop = lowest + self.config["atr_multiplier"] * cur_atr
-            return min(new_stop, position.stop_loss)  # only move down
+            return max(position.stop_loss, float(closes.max()) - distance)
+        return min(position.stop_loss, float(closes.min()) + distance)

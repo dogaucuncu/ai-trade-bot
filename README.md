@@ -419,6 +419,9 @@ python main.py
 # Verbose logging ile
 python main.py -v
 
+# Dashboard hazır olunca tarayıcıda açılsın (start.bat böyle başlatır)
+python main.py --open
+
 # Live mode (gerçek para!)
 python main.py --mode live
 ```

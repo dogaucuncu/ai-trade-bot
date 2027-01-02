@@ -1214,15 +1214,6 @@ class BotEngine:
                 if exit_info is not None:
                     reason, price = exit_info
                     await self._close_position(pos, price, reason=reason)
-                elif pos.strategy_name == "momentum":
-                    # Update trailing stop for momentum positions
-                    new_stop = self.momentum.calc_trailing_stop(df, pos)
-                    if new_stop != pos.stop_loss:
-                        pos.stop_loss = new_stop
-                        logger.debug(
-                            "[engine] Trailing stop updated for {} → {:.6f}",
-                            pos.symbol, new_stop,
-                        )
 
             except Exception:
                 logger.exception("[engine] Error monitoring position {}", pid)
@@ -1248,7 +1239,7 @@ class BotEngine:
 
         df = await self._fetch_data(pos.symbol, tf, limit=600 if tf_min >= 60 else 300)
         if df is None or df.empty:
-            return None  # retried on the next tick
+            return None  # retried in the next 15-minute slot, see _tick()
         self._last_exit_eval[pos.position_id] = bar_close_min
         df = self._closed_bars(df, tf)  # closed bars only, same as entries
         close = float(df["close"].iloc[-1])
@@ -1267,19 +1258,22 @@ class BotEngine:
         if strat.should_exit(df, pos):
             return "strategy_exit", close
 
-        # Trailing stop (e.g. chandelier on trend_breakout): only ever raised.
+        # Trailing stop (e.g. chandelier on trend_breakout): only ever tightened.
         if hasattr(strat, "update_stop"):
             new_stop = float(strat.update_stop(df, pos))
-            if pos.side == TradeAction.BUY and new_stop > pos.stop_loss:
-                if await self._move_stop(pos, new_stop):
-                    return "stop_loss", pos.stop_loss
+            if pos.side == TradeAction.BUY:
+                tighter = new_stop > pos.stop_loss
+            else:
+                tighter = new_stop < pos.stop_loss
+            if tighter and await self._move_stop(pos, new_stop):
+                return "stop_loss", pos.stop_loss
         return None
 
     async def _move_stop(self, pos: Position, new_stop: float) -> bool:
-        """Raise a long's stop, persist it, and move the exchange stop (live).
+        """Tighten the stop, persist it, and move the exchange stop (live).
 
         The in-process monitor uses the new level from now on in any case. If the
-        exchange refuses it, the old level goes back: a lower stop protects the
+        exchange refuses it, the old level goes back: a wider stop protects the
         position better than none when the bot is off.
 
         Returns ``True`` if the old exchange stop turns out to have filled.
